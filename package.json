@@ -30,9 +30,9 @@
   },
   "dependencies": {
     "fastify": "5.12.8",
-    "node-pg-migrate": "9.0.0",
+    "node-pg-migrate": "9.0.1",
     "pg": "8.23.1",
-    "unpdf": "2.2.1",
+    "unpdf": "2.2.3",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -48,8 +48,8 @@
   },
   "overrides": {
     "node-pg-migrate": {
-      "glob": "14.0.3",
-      "minimatch": "11.0.3"
+      "glob": "14.0.6",
+      "minimatch": "11.0.10"
     }
   }
 }
