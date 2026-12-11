@@ -123,6 +123,7 @@ describe('OutboundWorker', () => {
       claimed: 0,
       deferred: 0,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 0,
     });
     expect(store.claimBatch).not.toHaveBeenCalled();
@@ -177,6 +178,7 @@ describe('OutboundWorker', () => {
       claimed: 1,
       deferred: 0,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 0,
     });
     expect(order).toEqual(['claim', 'authorize', 'dispatch-start', 'provider', 'persist']);
@@ -262,6 +264,7 @@ describe('OutboundWorker', () => {
       claimed: 2,
       deferred: 1,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 0,
     });
     expect(provider.send).not.toHaveBeenCalled();
@@ -308,6 +311,7 @@ describe('OutboundWorker', () => {
       claimed: 3,
       deferred: 1,
       failed: 1,
+      rateLimitDeferred: 0,
       unknown: 1,
     });
     expect(provider.send).toHaveBeenCalledTimes(3);
@@ -334,6 +338,7 @@ describe('OutboundWorker', () => {
       claimed: 2,
       deferred: 0,
       failed: 1,
+      rateLimitDeferred: 0,
       unknown: 0,
     });
     expect(provider.send).toHaveBeenCalledTimes(1);
@@ -364,6 +369,7 @@ describe('OutboundWorker', () => {
       claimed: 2,
       deferred: 0,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 2,
     });
     expect(provider.send).toHaveBeenCalledTimes(2);
@@ -447,6 +453,7 @@ describe('OutboundWorker', () => {
       claimed: 1,
       deferred: 1,
       failed: 0,
+      rateLimitDeferred: 1,
       unknown: 0,
     });
     expect(store.markDispatchStarted).not.toHaveBeenCalled();

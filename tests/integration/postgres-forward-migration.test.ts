@@ -15,7 +15,7 @@ afterAll(async () => {
 });
 const options = () => ({
   schema: database.schema,
-  expectedSchemaRevision: '000019',
+  expectedSchemaRevision: '000021',
   timeoutMilliseconds: 10000,
 });
 
@@ -50,10 +50,10 @@ test('fresh empty application schema forward-migrates once and replay is safe', 
     (await database.pool.query('select count(*)::int as count from pgmigrations')).rows,
   ).toEqual([{ count: 0 }]);
   expect(await runForwardMigrations(database.pool, options())).toEqual({
-    schemaRevision: '000019',
+    schemaRevision: '000021',
   });
   expect(await runForwardMigrations(database.pool, options())).toEqual({
-    schemaRevision: '000019',
+    schemaRevision: '000021',
   });
   expect(
     (await database.pool.query('select count(*)::int as count from pgmigrations')).rows,
@@ -67,7 +67,7 @@ test('old admission schema upgrades without discarding its receipt evidence', as
     ['a'.repeat(64), new Date('2030-03-01T00:00:00.000Z')],
   );
   expect(await runForwardMigrations(database.pool, options())).toEqual({
-    schemaRevision: '000019',
+    schemaRevision: '000021',
   });
   expect(
     (await database.pool.query('select count(*)::int as count from webhook_receipts')).rows,

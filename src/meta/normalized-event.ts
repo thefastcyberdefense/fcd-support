@@ -32,6 +32,7 @@ export interface NormalizedCustomerMessage extends NormalizedMessageBase {
 
 export interface NormalizedBusinessMessageEcho extends NormalizedMessageBase {
   readonly kind: 'business_message_echo';
+  readonly messengerEchoAttemptRef?: string;
   readonly text: string;
 }
 

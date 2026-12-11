@@ -134,6 +134,7 @@ async function seedIntent(
     readonly accountSuffix?: string;
     readonly externalContactId?: string;
     readonly evaluatedAt?: Date;
+    readonly occurredAt?: Date;
   } = {},
 ) {
   const evaluatedAt = options.evaluatedAt ?? workAt;
@@ -146,7 +147,7 @@ async function seedIntent(
     fixtureKey: `outbound_work_${key}`,
     identity: customerIdentity,
     messageText: 'Synthetic customer source excluded from outbound work state.',
-    occurredAt: new Date(evaluatedAt.getTime() - 60 * 60 * 1000),
+    occurredAt: options.occurredAt ?? new Date(evaluatedAt.getTime() - 60 * 60 * 1000),
   });
   await pool.query(
     `insert into support_reply_drafts
@@ -872,7 +873,7 @@ describe('PostgreSQL outbound work store', () => {
     ).resolves.toMatchObject({ status: 'authorized' });
   });
 
-  test('rejects stale pre-deferral leases and refuses deferral past expiry or window close', async () => {
+  test('rejects stale pre-deferral leases and refuses deferral at the retention deadline', async () => {
     const limits = { ...generous, global1Minute: 1, perContact15Minute: 1, workerBatchSize: 1 };
     await seedPolicy(limits);
     const sharedContact = 'CONTACT_TEST_outbound_work_defer_expiry';
@@ -917,7 +918,7 @@ describe('PostgreSQL outbound work store', () => {
     const expiring = await seedIntent('defer_expiring', { externalContactId: sharedContact });
     await pool.query(
       `update conversation_retention_states set expires_at = $2 where conversation_id = $1`,
-      [expiring.conversationId, new Date(workAt.getTime() + 10 * 60_000)],
+      [expiring.conversationId, new Date(workAt.getTime() + 15 * 60_000)],
     );
     const expiringClaim = await claimOne(store, workAt, 'WORKER_TEST_defer_expiring');
     expect(expiringClaim.intentRef).toBe(expiring.intentRef);
@@ -936,6 +937,161 @@ describe('PostgreSQL outbound work store', () => {
     ).resolves.toMatchObject({
       rows: [
         { next_attempt_at: null, state: 'terminal_failed', terminal_reason: 'limit_exhausted' },
+      ],
+    });
+  });
+
+  test.each(['service window', 'active review', 'burst plus daily cap'])(
+    'does not defer across %s',
+    async (deadline) => {
+      const limits = {
+        ...generous,
+        global1Minute: 1,
+        globalUtcDay: deadline === 'burst plus daily cap' ? 1 : generous.globalUtcDay,
+        workerBatchSize: 1,
+      };
+      await seedPolicy(limits);
+      await seedIntent('deadline_holder');
+      const reply = await seedIntent(
+        'deadline_reply',
+        deadline === 'service window'
+          ? { occurredAt: new Date(workAt.getTime() - 86_400_000 + 59_999) }
+          : {},
+      );
+      if (deadline === 'active review') {
+        await pool.query(
+          `update conversation_retention_states set lifecycle_class = 'active_client',
+             anchor_at = null, expires_at = null, relationship_status = 'open',
+             relationship_started_at = $2, last_active_review_at = $2,
+             next_active_review_at = $3 where conversation_id = $1`,
+          [reply.conversationId, workAt, new Date(workAt.getTime() + 60_000)],
+        );
+      }
+      const store = workStore(limits);
+      const holder = await claimOne(store, workAt, 'WORKER_TEST_deadline_holder');
+      await expect(
+        store.authorizeAttempt({
+          evaluatedAt: workAt,
+          intentRef: holder.intentRef,
+          leaseRef: holder.leaseRef,
+        }),
+      ).resolves.toMatchObject({ status: 'authorized' });
+      const claim = await claimOne(store, workAt, 'WORKER_TEST_deadline_reply');
+      expect(claim.intentRef).toBe(reply.intentRef);
+      await expect(
+        store.authorizeAttempt({
+          evaluatedAt: workAt,
+          intentRef: claim.intentRef,
+          leaseRef: claim.leaseRef,
+        }),
+      ).resolves.toEqual({ reason: 'limit_exhausted', status: 'denied' });
+      await expect(
+        pool.query(
+          `select state, next_attempt_at, rate_limit_deferral_count, first_rate_limit_deferred_at
+         from outbound_intents where intent_ref = $1`,
+          [reply.intentRef],
+        ),
+      ).resolves.toMatchObject({
+        rows: [
+          {
+            state: 'terminal_failed',
+            next_attempt_at: null,
+            rate_limit_deferral_count: 0,
+            first_rate_limit_deferred_at: null,
+          },
+        ],
+      });
+    },
+  );
+
+  test('uses the oldest weighted reservation when the active limit is lower', async () => {
+    const limits = { ...generous, global1Minute: 2, workerBatchSize: 1 };
+    await seedPolicy(limits);
+    await seedIntent('weighted_quota');
+    const earlier = new Date(workAt.getTime() - 30_000);
+    const later = new Date(workAt.getTime() - 15_000);
+    // Synthetic reservations already persisted under an earlier, larger quota.
+    for (const [start, count] of [
+      [earlier, 3],
+      [later, 1],
+    ] as const) {
+      await pool.query(
+        `insert into outbound_rate_windows
+          (policy_version_id, window_kind, window_started_at, window_ended_at, expires_at,
+           reservation_count, created_at, updated_at)
+         select id, 'global_1_minute', $1::timestamptz, $1::timestamptz + interval '1 minute',
+                $1::timestamptz + interval '1 minute', $2, $1, $1
+         from outbound_policy_versions`,
+        [start, count],
+      );
+    }
+    const store = workStore(limits);
+    const claim = await claimOne(store, workAt, 'WORKER_TEST_weighted_quota');
+    await expect(
+      store.authorizeAttempt({
+        evaluatedAt: workAt,
+        intentRef: claim.intentRef,
+        leaseRef: claim.leaseRef,
+      }),
+    ).resolves.toEqual({
+      status: 'deferred',
+      reason: 'limit_exhausted',
+      nextAttemptAt: new Date(earlier.getTime() + 60_000),
+    });
+  });
+
+  test('counts real repeat deferrals and preserves the first observation without a new attempt', async () => {
+    const limits = { ...generous, global1Minute: 1, workerBatchSize: 1 };
+    await seedPolicy(limits);
+    await seedIntent('tracking_holder');
+    const reply = await seedIntent('tracking_reply');
+    const store = workStore(limits);
+    const authorize = async (time: Date, worker: string) => {
+      const claim = await claimOne(store, time, worker);
+      return {
+        intentRef: claim.intentRef,
+        outcome: await store.authorizeAttempt({
+          evaluatedAt: time,
+          intentRef: claim.intentRef,
+          leaseRef: claim.leaseRef,
+        }),
+      };
+    };
+    await expect(authorize(workAt, 'WORKER_TEST_tracking_holder')).resolves.toMatchObject({
+      outcome: { status: 'authorized' },
+    });
+    const firstUnlock = new Date(workAt.getTime() + 60_000);
+    await expect(authorize(workAt, 'WORKER_TEST_tracking_first')).resolves.toEqual({
+      intentRef: reply.intentRef,
+      outcome: { status: 'deferred', reason: 'limit_exhausted', nextAttemptAt: firstUnlock },
+    });
+    const competitor = await seedIntent('tracking_competitor', {
+      evaluatedAt: new Date(firstUnlock.getTime() - 1),
+    });
+    await expect(authorize(firstUnlock, 'WORKER_TEST_tracking_competitor')).resolves.toMatchObject({
+      intentRef: competitor.intentRef,
+      outcome: { status: 'authorized' },
+    });
+    const secondUnlock = new Date(firstUnlock.getTime() + 60_000);
+    await expect(authorize(firstUnlock, 'WORKER_TEST_tracking_second')).resolves.toEqual({
+      intentRef: reply.intentRef,
+      outcome: { status: 'deferred', reason: 'limit_exhausted', nextAttemptAt: secondUnlock },
+    });
+    await expect(
+      pool.query(
+        `select intent.first_rate_limit_deferred_at, intent.rate_limit_deferral_count, intent.attempt_count,
+              (select count(*)::int from outbound_attempts where intent_id = intent.id) as attempts
+       from outbound_intents intent where intent.intent_ref = $1`,
+        [reply.intentRef],
+      ),
+    ).resolves.toMatchObject({
+      rows: [
+        {
+          first_rate_limit_deferred_at: workAt,
+          rate_limit_deferral_count: 2,
+          attempt_count: 0,
+          attempts: 0,
+        },
       ],
     });
   });

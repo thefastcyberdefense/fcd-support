@@ -76,6 +76,9 @@ function eventValues(
           ? 'event_time_too_far_future'
           : undefined,
     admissionOutcome,
+    storesProcessableDetails && event.kind === 'business_message_echo'
+      ? event.messengerEchoAttemptRef
+      : undefined,
   ];
 }
 
@@ -129,8 +132,8 @@ export class PostgresReceiptStore {
             `insert into webhook_events
              (receipt_id, idempotency_key, channel, event_kind, channel_account_id,
               contact_id, external_message_id, occurred_at, message_text,
-              message_status, reason_code, admission_outcome)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+              message_status, reason_code, admission_outcome, messenger_echo_attempt_ref)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
            on conflict (idempotency_key) do nothing
            returning id`,
             [

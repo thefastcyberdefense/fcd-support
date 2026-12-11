@@ -427,7 +427,7 @@ describe('PostgreSQL outbound worker flow', () => {
     await seedPolicy();
     const source = await seedIntent('daemon');
     await pool.query(
-      "insert into operations_deployments (git_revision,schema_revision,recorded_at,status) values ($1,'000019',$2,'started')",
+      "insert into operations_deployments (git_revision,schema_revision,recorded_at,status) values ($1,'000021',$2,'started')",
       ['c'.repeat(40), workAt],
     );
     const send = vi.fn(() =>
@@ -628,6 +628,7 @@ describe('PostgreSQL outbound worker flow', () => {
       claimed: 2,
       deferred: 1,
       failed: 0,
+      rateLimitDeferred: 1,
       unknown: 0,
     });
     expect(firstFake.contexts).toHaveLength(1);
@@ -643,6 +644,7 @@ describe('PostgreSQL outbound worker flow', () => {
       claimed: 1,
       deferred: 0,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 0,
     });
     expect(firstFake.contexts).toHaveLength(2);
@@ -1045,131 +1047,145 @@ describe('PostgreSQL outbound worker flow', () => {
     });
   });
 
-  test('defers temporary per-contact 15-minute limits and automatically sends when the slot opens without duplicates', async () => {
-    const limits = { ...generous, perContact15Minute: 1, perContact24Hour: 5 };
-    await seedPolicy(limits);
-    const first = await seedIntent('defer_auto_one');
-    const firstConvContact = (
-      await pool.query<{ readonly external_contact_id: string }>(
-        `select external_contact_id from channel_identities where channel_account_id = $1 limit 1`,
-        [first.identity.channelAccountId],
-      )
-    ).rows[0]?.external_contact_id;
-    expect(firstConvContact).toBe(first.identity.externalContactId);
+  test.each([false, true])(
+    'defers until the latest temporary limit opens without duplicate sends (combined scopes: %s)',
+    async (combinedScopes) => {
+      const limits = {
+        ...generous,
+        perContact15Minute: 1,
+        perContact24Hour: 5,
+        ...(combinedScopes ? { global1Minute: 1, whatsappAccount1Minute: 1 } : {}),
+      };
+      await seedPolicy(limits);
+      const first = await seedIntent('defer_auto_one');
+      const firstConvContact = (
+        await pool.query<{ readonly external_contact_id: string }>(
+          `select external_contact_id from channel_identities where channel_account_id = $1 limit 1`,
+          [first.identity.channelAccountId],
+        )
+      ).rows[0]?.external_contact_id;
+      expect(firstConvContact).toBe(first.identity.externalContactId);
 
-    const secondSource = await insertSyntheticAppliedCustomerEvent(pool, {
-      fixtureKey: 'defer_auto_two',
-      identity: first.identity,
-      messageText: 'Synthetic second question in same 15m window.',
-      occurredAt: new Date(workAt.getTime() + 1000),
-    });
-    await pool.query(
-      `insert into support_reply_drafts
+      const secondSource = await insertSyntheticAppliedCustomerEvent(pool, {
+        fixtureKey: 'defer_auto_two',
+        identity: first.identity,
+        messageText: 'Synthetic second question in same 15m window.',
+        occurredAt: new Date(workAt.getTime() + 1000),
+      });
+      await pool.query(
+        `insert into support_reply_drafts
          (draft_ref, source_webhook_event_id, conversation_id, decision_type,
           language, answer_text, state, retention_deadline, request_key, created_at)
        values ('DRAFT_TEST_defer_auto_two',$1,$2,'safe_failure','en',
                'Synthetic deferred reply.','ready',$3,'REQUEST_TEST_defer_auto_draft_2',$4)`,
-      [
-        secondSource.eventId,
-        secondSource.conversationId,
-        new Date(workAt.getTime() + 7 * 86_400_000),
-        new Date(workAt.getTime() + 2000),
-      ],
-    );
-    const secondCreated = await new PostgresOutboundIntentStore(
-      pool,
-      syntheticPrivacyKeyring,
-      generous,
-    ).createSupportIntent({
-      draftRef: 'DRAFT_TEST_defer_auto_two',
-      evaluatedAt: new Date(workAt.getTime() + 3000),
-      requestKey: 'REQUEST_TEST_defer_auto_intent_2',
-    });
-    if (secondCreated.status !== 'created') throw new Error('Second intent was not created');
+        [
+          secondSource.eventId,
+          secondSource.conversationId,
+          new Date(workAt.getTime() + 7 * 86_400_000),
+          new Date(workAt.getTime() + 2000),
+        ],
+      );
+      const secondCreated = await new PostgresOutboundIntentStore(
+        pool,
+        syntheticPrivacyKeyring,
+        generous,
+      ).createSupportIntent({
+        draftRef: 'DRAFT_TEST_defer_auto_two',
+        evaluatedAt: new Date(workAt.getTime() + 3000),
+        requestKey: 'REQUEST_TEST_defer_auto_intent_2',
+      });
+      if (secondCreated.status !== 'created') throw new Error('Second intent was not created');
 
-    const store = workStore(limits);
-    const fake = providerFrom([accepted('auto_one'), accepted('auto_two')]);
+      const store = workStore(limits);
+      const fake = providerFrom([accepted('auto_one'), accepted('auto_two')]);
 
-    // First send passes, second defers to +15m with 0 attempts & 0 escalations.
-    await expect(
-      worker(fake.provider, store).runBatch({
-        evaluatedAt: new Date(workAt.getTime() + 4000),
-        workerRef: 'WORKER_TEST_defer_initial',
-      }),
-    ).resolves.toEqual({
-      accepted: 1,
-      canceled: 0,
-      claimed: 2,
-      deferred: 1,
-      failed: 0,
-      unknown: 0,
-    });
-    expect(fake.contexts).toHaveLength(1);
+      // First send passes, second defers to +15m with 0 attempts & 0 escalations.
+      await expect(
+        worker(fake.provider, store).runBatch({
+          evaluatedAt: new Date(workAt.getTime() + 4000),
+          workerRef: 'WORKER_TEST_defer_initial',
+        }),
+      ).resolves.toEqual({
+        accepted: 1,
+        canceled: 0,
+        claimed: 2,
+        deferred: 1,
+        failed: 0,
+        rateLimitDeferred: 1,
+        unknown: 0,
+      });
+      expect(fake.contexts).toHaveLength(1);
 
-    const reopenAt = new Date(workAt.getTime() + 4000 + 15 * 60_000);
-    await expect(
-      pool.query(
-        `select state, attempt_count, next_attempt_at, terminal_reason
+      const reopenAt = new Date(workAt.getTime() + 4000 + 15 * 60_000);
+      await expect(
+        pool.query(
+          `select state, attempt_count, next_attempt_at, terminal_reason
          from outbound_intents where intent_ref = $1`,
-        [secondCreated.intentRef],
-      ),
-    ).resolves.toMatchObject({
-      rows: [
-        {
-          attempt_count: 0,
-          next_attempt_at: reopenAt,
-          state: 'pending',
-          terminal_reason: null,
-        },
-      ],
-    });
-    await expect(
-      pool.query(`select count(*)::int as count from outbound_escalation_outcomes`),
-    ).resolves.toMatchObject({ rows: [{ count: 0 }] });
+          [secondCreated.intentRef],
+        ),
+      ).resolves.toMatchObject({
+        rows: [
+          {
+            attempt_count: 0,
+            next_attempt_at: reopenAt,
+            state: 'pending',
+            terminal_reason: null,
+          },
+        ],
+      });
+      await expect(
+        pool.query(`select count(*)::int as count from outbound_escalation_outcomes`),
+      ).resolves.toMatchObject({ rows: [{ count: 0 }] });
 
-    // Before slot reopens: nothing claimed or sent.
-    await expect(
-      worker(fake.provider, store).runBatch({
-        evaluatedAt: new Date(reopenAt.getTime() - 1),
-        workerRef: 'WORKER_TEST_defer_early',
-      }),
-    ).resolves.toEqual({
-      accepted: 0,
-      canceled: 0,
-      claimed: 0,
-      deferred: 0,
-      failed: 0,
-      unknown: 0,
-    });
-    expect(fake.contexts).toHaveLength(1);
+      await expect(
+        pool.query('select sum(reservation_count)::int as count from outbound_rate_windows'),
+      ).resolves.toMatchObject({ rows: [{ count: 5 }] });
 
-    // Racing two concurrent workers right as the slot opens sends exactly once.
-    const concurrentResults = await Promise.all([
-      worker(fake.provider, store).runBatch({
-        evaluatedAt: reopenAt,
-        workerRef: 'WORKER_TEST_defer_race_a',
-      }),
-      worker(fake.provider, store).runBatch({
-        evaluatedAt: reopenAt,
-        workerRef: 'WORKER_TEST_defer_race_b',
-      }),
-    ]);
-    expect(concurrentResults.reduce((sum, item) => sum + item.accepted, 0)).toBe(1);
-    expect(concurrentResults.reduce((sum, item) => sum + item.claimed, 0)).toBe(1);
-    expect(fake.contexts).toHaveLength(2);
-    await expect(
-      pool.query(
-        `select state, attempt_count, next_attempt_at
+      // Before slot reopens: nothing claimed or sent.
+      await expect(
+        worker(fake.provider, store).runBatch({
+          evaluatedAt: new Date(reopenAt.getTime() - 1),
+          workerRef: 'WORKER_TEST_defer_early',
+        }),
+      ).resolves.toEqual({
+        accepted: 0,
+        canceled: 0,
+        claimed: 0,
+        deferred: 0,
+        failed: 0,
+        rateLimitDeferred: 0,
+        unknown: 0,
+      });
+      expect(fake.contexts).toHaveLength(1);
+
+      // Racing two concurrent workers right as the slot opens sends exactly once.
+      const concurrentResults = await Promise.all([
+        worker(fake.provider, store).runBatch({
+          evaluatedAt: reopenAt,
+          workerRef: 'WORKER_TEST_defer_race_a',
+        }),
+        worker(fake.provider, store).runBatch({
+          evaluatedAt: reopenAt,
+          workerRef: 'WORKER_TEST_defer_race_b',
+        }),
+      ]);
+      expect(concurrentResults.reduce((sum, item) => sum + item.accepted, 0)).toBe(1);
+      expect(concurrentResults.reduce((sum, item) => sum + item.claimed, 0)).toBe(1);
+      expect(fake.contexts).toHaveLength(2);
+      await expect(
+        pool.query(
+          `select state, attempt_count, next_attempt_at
          from outbound_intents where intent_ref = $1`,
-        [secondCreated.intentRef],
-      ),
-    ).resolves.toMatchObject({
-      rows: [{ attempt_count: 1, next_attempt_at: null, state: 'provider_accepted' }],
-    });
-    await expect(
-      pool.query(`select count(*)::int as count from outbound_attempts`),
-    ).resolves.toMatchObject({ rows: [{ count: 2 }] });
-  });
+          [secondCreated.intentRef],
+        ),
+      ).resolves.toMatchObject({
+        rows: [{ attempt_count: 1, next_attempt_at: null, state: 'provider_accepted' }],
+      });
+      await expect(
+        pool.query(`select count(*)::int as count from outbound_attempts`),
+      ).resolves.toMatchObject({ rows: [{ count: 2 }] });
+    },
+  );
 
   test('cancels a deferred reply on expiry, human takeover, or privacy change before dispatch', async () => {
     const limits = { ...generous, global1Minute: 1 };
@@ -1194,6 +1210,7 @@ describe('PostgreSQL outbound worker flow', () => {
       claimed: 5,
       deferred: 4,
       failed: 0,
+      rateLimitDeferred: 4,
       unknown: 0,
     });
     expect(holder.intentRef).toBeDefined();
@@ -1249,6 +1266,7 @@ describe('PostgreSQL outbound worker flow', () => {
       claimed: 4,
       deferred: 0,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 0,
     });
     expect(fake.contexts).toHaveLength(1);

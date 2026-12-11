@@ -41,7 +41,7 @@ async function fixture(missing?: 'import' | 'hold' | 'gate', scope = database) {
     schema: scope.schema,
   };
   await scope.pool.query(
-    "insert into operations_restore_runs(restore_ref,backup_ref,checkpoint_ref,git_revision,schema_revision,state,recorded_at) values($1,$2,$3,$4,'000019','isolated',$5)",
+    "insert into operations_restore_runs(restore_ref,backup_ref,checkpoint_ref,git_revision,schema_revision,state,recorded_at) values($1,$2,$3,$4,'000021','isolated',$5)",
     [restoreRef, backupRef, checkpointRef, 'd'.repeat(40), at],
   );
   if (missing !== 'import')
@@ -65,7 +65,7 @@ async function fixture(missing?: 'import' | 'hold' | 'gate', scope = database) {
     backupRef,
     checkpointRef,
     gitRevision: 'd'.repeat(40),
-    schemaRevision: '000019',
+    schemaRevision: '000021',
     target,
     sourceSystemIdentifier: '1234567890123456789',
     gateRef,
@@ -159,7 +159,7 @@ test('refuses sealing replay instead of treating a copied old pass as current au
 test('refuses a failed run without inserting partial pass evidence', async () => {
   const input = await fixture();
   await database.pool.query(
-    "insert into operations_restore_runs(restore_ref,backup_ref,checkpoint_ref,git_revision,schema_revision,state,recorded_at) values($1,$2,$3,$4,'000019','failed',$5)",
+    "insert into operations_restore_runs(restore_ref,backup_ref,checkpoint_ref,git_revision,schema_revision,state,recorded_at) values($1,$2,$3,$4,'000021','failed',$5)",
     [input.restoreRef, input.backupRef, input.checkpointRef, input.gitRevision, input.evaluatedAt],
   );
   await expect(new PostgresRestoreEvidence(database.pool).seal(input)).rejects.toThrow(

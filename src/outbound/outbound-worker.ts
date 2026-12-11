@@ -28,6 +28,7 @@ export interface OutboundBatchResult {
   readonly claimed: number;
   readonly deferred: number;
   readonly failed: number;
+  readonly rateLimitDeferred: number;
   readonly unknown: number;
 }
 
@@ -74,6 +75,7 @@ interface MutableBatchResult {
   claimed: number;
   deferred: number;
   failed: number;
+  rateLimitDeferred: number;
   unknown: number;
 }
 
@@ -159,6 +161,7 @@ export class OutboundWorker {
         claimed: 0,
         deferred: 0,
         failed: 0,
+        rateLimitDeferred: 0,
         unknown: 0,
       });
     }
@@ -172,6 +175,7 @@ export class OutboundWorker {
       claimed: claims.length,
       deferred: 0,
       failed: 0,
+      rateLimitDeferred: 0,
       unknown: 0,
     };
     for (const claim of claims) {
@@ -209,6 +213,9 @@ export class OutboundWorker {
       return;
     }
     if (authorization.status === 'duplicate' || authorization.status === 'deferred') {
+      if (authorization.status === 'deferred' && authorization.reason === 'limit_exhausted') {
+        counts.rateLimitDeferred += 1;
+      }
       counts.deferred += 1;
       return;
     }
@@ -241,7 +248,11 @@ export class OutboundWorker {
         leaseRef: claim.leaseRef,
         startedAt: this.#now(),
       });
-      if (started.status === 'duplicate') {
+      if (started.status === 'canceled') {
+        counts.canceled += 1;
+        return;
+      }
+      if (started.status !== 'started') {
         counts.deferred += 1;
         return;
       }

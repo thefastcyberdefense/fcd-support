@@ -2,6 +2,7 @@ import type pg from 'pg';
 import { z } from 'zod';
 
 import { insertPolicyAuditOutcome } from './postgres-policy-helpers.js';
+import { recoveryHeld } from './postgres-runtime-work-common.js';
 import { withBoundedTransaction } from './postgres-transaction.js';
 
 interface CorrelatedEchoRow {
@@ -45,7 +46,7 @@ const expirySchema = z.strictObject({
   limit: z.number().int().min(1).max(1000),
 });
 
-export async function correlateAcceptedMessengerEcho(
+export async function correlateMessengerServiceEcho(
   client: pg.PoolClient,
   webhookEventId: string,
   conversationId: string,
@@ -56,20 +57,26 @@ export async function correlateAcceptedMessengerEcho(
      join outbound_attempts as attempt
        on attempt.channel = event.channel
       and attempt.channel_account_id = event.channel_account_id
-      and attempt.provider_message_id = event.external_message_id
-      and attempt.state = 'provider_accepted'
+      and (
+        (attempt.state = 'provider_accepted' and attempt.provider_message_id = event.external_message_id)
+        or (
+          attempt.state in ('dispatch_started', 'delivery_unknown')
+          and event.messenger_echo_attempt_ref = attempt.attempt_ref
+          and event.occurred_at >= attempt.dispatch_started_at
+        )
+      )
      join outbound_intents as intent
        on intent.id = attempt.intent_id
       and intent.conversation_id = $2
      join outbound_echo_correlation_holds as hold
        on hold.attempt_id = attempt.id
-      and hold.state = 'open'
-      and event.occurred_at < hold.expires_at
+      and hold.state in ('open', 'expired')
      where event.id = $1
        and event.admission_outcome = 'pending'
        and event.event_kind = 'business_message_echo'
        and event.channel = 'messenger'
-     for update of intent`,
+     order by (attempt.provider_message_id = event.external_message_id) desc nulls last, attempt.id
+     limit 1 for update of intent`,
     [webhookEventId, conversationId],
   );
   const correlated = selected.rows[0];
@@ -140,7 +147,7 @@ export async function processMessengerBusinessEcho(
   const conversationRow = conversation.rows[0];
   if (conversationRow === undefined) return { status: 'not_processable' };
   const conversationId = conversationRow.id;
-  if (await correlateAcceptedMessengerEcho(client, event.id, conversationId)) {
+  if (await correlateMessengerServiceEcho(client, event.id, conversationId)) {
     return {
       conversationId,
       outcome: 'service_echo_correlated',
@@ -292,31 +299,59 @@ export class PostgresOutboundEchoCorrelation {
     readonly selfEchoes: number;
   }> {
     const input = expirySchema.parse(inputValue);
-    return withBoundedTransaction(this.pool, async (client) => {
-      const expired = await client.query<{ readonly conversation_id: string; readonly id: string }>(
-        `select id, conversation_id
-         from outbound_echo_correlation_holds
-         where state = 'open' and expires_at <= $1
-         order by expires_at, id
-         for update skip locked
-         limit $2`,
+    const pendingEvents = await withBoundedTransaction(this.pool, async (client) => {
+      if (await recoveryHeld(client)) return [];
+      await client.query(
+        `with expired as (
+           select id from outbound_echo_correlation_holds
+           where state = 'open' and expires_at <= $1
+           order by expires_at, id
+           for update skip locked
+           limit $2
+         )
+         update outbound_echo_correlation_holds as hold
+         set state = 'expired', resolution_code = 'hold_expired',
+             resolved_at = greatest(hold.created_at, $1)
+         from expired where hold.id = expired.id`,
         [input.evaluatedAt, input.limit],
       );
-      let paused = 0;
-      let selfEchoes = 0;
-      for (const hold of expired.rows) {
-        await client.query(
-          `update outbound_echo_correlation_holds
-           set state = 'expired', resolution_code = 'hold_expired',
-               resolved_at = greatest(created_at, $2)
-           where id = $1`,
-          [hold.id, input.evaluatedAt],
-        );
-        const resolved = await resolvePendingMessengerEchoes(client, hold.conversation_id);
-        paused += resolved.paused;
-        selfEchoes += resolved.selfEchoes;
-      }
-      return { paused, selfEchoes };
+
+      // Re-select unapplied echoes so a restart between transactions cannot strand them.
+      const pending = await client.query<{ readonly id: string }>(
+        `select event.id
+         from webhook_events as event
+         join channel_identities as identity
+           on identity.channel = event.channel
+          and identity.channel_account_id = event.channel_account_id
+          and identity.external_contact_id = event.contact_id
+         join conversations as conversation on conversation.channel_identity_id = identity.id
+         where event.channel = 'messenger'
+           and event.event_kind = 'business_message_echo'
+           and event.admission_outcome = 'pending'
+           and event.occurred_at is not null
+           and not exists (
+             select 1 from webhook_event_applications where webhook_event_id = event.id
+           )
+           and not exists (
+             select 1 from outbound_echo_correlation_holds as hold
+             where hold.conversation_id = conversation.id and hold.state = 'open'
+           )
+         order by event.occurred_at, event.id
+         limit $1`,
+        [input.limit],
+      );
+      return pending.rows;
     });
+    let paused = 0;
+    let selfEchoes = 0;
+    for (const event of pendingEvents) {
+      const result = await withBoundedTransaction(this.pool, async (client) => {
+        if (await recoveryHeld(client)) return { status: 'not_processable' };
+        return processMessengerBusinessEcho(client, event.id);
+      });
+      if (result.status === 'human_pause_applied') paused += 1;
+      if (result.status === 'self_echo') selfEchoes += 1;
+    }
+    return { paused, selfEchoes };
   }
 }

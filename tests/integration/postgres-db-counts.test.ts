@@ -76,7 +76,7 @@ beforeAll(async () => {
 
   await database.pool.query(
     `insert into operations_deployments(git_revision, schema_revision, status, recorded_at)
-     values ($1, '000019', 'succeeded', $2)`,
+     values ($1, '000021', 'succeeded', $2)`,
     [revision, at],
   );
   const receipt = await database.pool.query<{ id: string }>(
