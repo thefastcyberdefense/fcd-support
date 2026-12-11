@@ -386,8 +386,8 @@ process.exit(1);
     join(bin, 'docker'),
     `#!/bin/bash
 export SystemRoot="$FCD_TEST_DOCKER_SYSTEM_ROOT" TEMP="$FCD_TEST_DOCKER_TEMP" TMP="$FCD_TEST_DOCKER_TEMP"
-fixture_dir="$(cd -- "$(dirname -- "$0")/.." && { pwd -W 2>/dev/null || pwd -P; })" || exit 1
-exec "$FCD_TEST_DOCKER_NODE" "$fixture_dir/fake-docker.mjs" "$@"
+cd -- "\${0%/*}/.." || exit 1
+exec "$FCD_TEST_DOCKER_NODE" ./fake-docker.mjs "$@"
 `,
     { mode: 0o700 },
   );
