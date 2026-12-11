@@ -186,22 +186,28 @@ it('failed initializer is removed by its exact ID before owned volume cleanup', 
   expect(log).toMatch(/^volume rm .*ro-backups$/mu);
 });
 
-it('stalled child harness execution hits bounded deadline and reaps before fixture cleanup', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'fcd-backup-harness-stall-'));
-  roots.push(root);
-  const bin = join(root, 'bin');
-  const trace = join(root, 'trace');
-  await setupBin(bin);
-  const stallTimeoutMs = process.platform === 'win32' ? 2000 : 1500;
-  const maxStallElapsedMs = process.platform === 'win32' ? 5000 : 3500;
-  const start = Date.now();
-  await expect(
-    runBackupHarness(bin, trace, { SIMULATE_STALL: '1' }, stallTimeoutMs),
-  ).rejects.toThrow(new RegExp(`Process exit timed out after ${String(stallTimeoutMs)}ms`, 'u'));
-  expect(Date.now() - start).toBeLessThan(maxStallElapsedMs);
-  const log = await readFile(trace, 'utf8');
-  expect(log).toContain('INITIALIZER_START');
-});
+it(
+  'stalled child harness execution hits bounded deadline and reaps before fixture cleanup',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fcd-backup-harness-stall-'));
+    roots.push(root);
+    const bin = join(root, 'bin');
+    const trace = join(root, 'trace');
+    await setupBin(bin);
+    // Git Bash starts a subprocess for each mocked Docker command on Windows.
+    // Keep the execution deadline below the initializer's ten-second simulated stall.
+    const stallTimeoutMs = process.platform === 'win32' ? 9000 : 1500;
+    const maxStallElapsedMs = process.platform === 'win32' ? 12500 : 3500;
+    const start = Date.now();
+    await expect(
+      runBackupHarness(bin, trace, { SIMULATE_STALL: '1' }, stallTimeoutMs),
+    ).rejects.toThrow(new RegExp(`Process exit timed out after ${String(stallTimeoutMs)}ms`, 'u'));
+    expect(Date.now() - start).toBeLessThan(maxStallElapsedMs);
+    const log = await readFile(trace, 'utf8');
+    expect(log).toContain('INITIALIZER_START');
+  },
+  process.platform === 'win32' ? 15000 : 5000,
+);
 
 it('failed initialization and interrupted barrier paths reap children before fixture cleanup', async () => {
   const root = await mkdtemp(join(tmpdir(), 'fcd-backup-harness-reap-'));
