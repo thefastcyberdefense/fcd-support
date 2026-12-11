@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMockDocker } from './helpers/backup-harness-fixture.js';
 import {
@@ -43,18 +43,21 @@ async function runBackupHarness(
   extraEnv: Record<string, string> = {},
   timeoutMs = CHILD_DEADLINE_MS,
 ) {
-  const scriptPath = resolve('scripts/test-encrypted-backup.sh').replaceAll('\\', '/');
-  return runBoundedCommand(bash, ['--noprofile', '--norc', scriptPath, 'unit'], {
-    timeoutMs,
-    termTimeoutMs: CHILD_TERM_GRACE_MS,
-    killTimeoutMs: CHILD_KILL_GRACE_MS,
-    env: {
-      PATH: bin + delimiter + (process.env.PATH ?? ''),
-      SystemRoot: process.env.SystemRoot,
-      TASK_TRACE: trace.replaceAll('\\', '/'),
-      ...extraEnv,
+  return runBoundedCommand(
+    bash,
+    ['--noprofile', '--norc', './scripts/test-encrypted-backup.sh', 'unit'],
+    {
+      timeoutMs,
+      termTimeoutMs: CHILD_TERM_GRACE_MS,
+      killTimeoutMs: CHILD_KILL_GRACE_MS,
+      env: {
+        PATH: bin + delimiter + (process.env.PATH ?? ''),
+        SystemRoot: process.env.SystemRoot,
+        TASK_TRACE: trace.replaceAll('\\', '/'),
+        ...extraEnv,
+      },
     },
-  });
+  );
 }
 
 describe('test-encrypted-backup harness containment', () => {

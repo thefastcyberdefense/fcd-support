@@ -3,11 +3,31 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { ReadableStream } from 'node:stream/web';
 
+import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes } from 'parse5';
+
 import type { ManifestFetch } from '../model/manifest-client.js';
 
 const MAXIMUM_HTML_BYTES = 512 * 1024;
 const MAXIMUM_SNAPSHOT_CHARS = 11_900;
 const WEBSITE_FETCH_TIMEOUT_MS = 10_000;
+const HIDDEN_ELEMENTS = new Set(['head', 'script', 'style', 'noscript', 'template']);
+const BLOCK_ELEMENTS = new Set([
+  'article',
+  'br',
+  'dd',
+  'div',
+  'dt',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'li',
+  'p',
+  'section',
+  'tr',
+]);
 
 export interface WebsiteCandidate {
   readonly languageHint: 'bn' | 'en';
@@ -123,20 +143,39 @@ export function isAllowedWebsiteImportUrl(rawUrl: string): boolean {
   }
 }
 
-function decodeHtmlEntities(text: string): string {
-  return text
-    .replaceAll('&nbsp;', ' ')
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'");
+function childElement(
+  parent: DefaultTreeAdapterTypes.ParentNode | undefined,
+  name: string,
+): DefaultTreeAdapterTypes.Element | undefined {
+  return parent?.childNodes
+    .filter((node) => defaultTreeAdapter.isElementNode(node))
+    .find((node) => node.tagName === name);
 }
 
-function stripTags(htmlFragment: string): string {
-  return decodeHtmlEntities(htmlFragment.replace(/<[^>]+>/gu, ' '))
-    .replace(/\s+/gu, ' ')
-    .trim();
+function extractText(parent: DefaultTreeAdapterTypes.Element | undefined): string {
+  const text: string[] = [];
+  const pending: (DefaultTreeAdapterTypes.ChildNode | '\n')[] =
+    parent === undefined ? [] : parent.childNodes.slice().reverse();
+
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === undefined) break;
+    if (node === '\n') {
+      text.push(node);
+    } else if (defaultTreeAdapter.isTextNode(node)) {
+      text.push(node.value);
+    } else if (defaultTreeAdapter.isElementNode(node) && !HIDDEN_ELEMENTS.has(node.tagName)) {
+      if (BLOCK_ELEMENTS.has(node.tagName)) {
+        text.push('\n');
+        pending.push('\n');
+      }
+      for (let index = node.childNodes.length - 1; index >= 0; index -= 1) {
+        const child = node.childNodes[index];
+        if (child !== undefined) pending.push(child);
+      }
+    }
+  }
+  return text.join('');
 }
 
 function hasBengaliScript(text: string): boolean {
@@ -148,21 +187,16 @@ export function extractWebsiteSnapshotCandidates(
   normalizedUrl: string,
 ): ExtractedWebsiteContent {
   const url = normalizeWebsiteImportUrl(normalizedUrl);
-  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/iu.exec(rawHtmlOrText);
-  const title =
-    titleMatch?.[1] !== undefined && stripTags(titleMatch[1]) !== ''
-      ? stripTags(titleMatch[1]).slice(0, 200)
-      : new URL(url).hostname;
+  // The HTML parser resolves character references once. Only text nodes are imported.
+  const root = childElement(parse(rawHtmlOrText), 'html');
+  const titleText = extractText(childElement(childElement(root, 'head'), 'title'))
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const title = titleText.slice(0, 200) || new URL(url).hostname;
 
-  const cleaned = rawHtmlOrText
-    .replace(/<script[\s\S]*?<\/script>/giu, '\n')
-    .replace(/<style[\s\S]*?<\/style>/giu, '\n')
-    .replace(/<noscript[\s\S]*?<\/noscript>/giu, '\n')
-    .replace(/<(?:br|\/p|\/div|\/h[1-6]|\/li|\/tr|\/section|\/article|\/dt|\/dd)[^>]*>/giu, '\n');
-
-  const lines = cleaned
+  const lines = extractText(childElement(root, 'body'))
     .split(/\r?\n/u)
-    .map((line) => stripTags(line))
+    .map((line) => line.replace(/\s+/gu, ' ').trim())
     .filter((line) => line.length >= 2);
 
   const uniqueLines: string[] = [];

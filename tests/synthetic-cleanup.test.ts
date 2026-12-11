@@ -75,10 +75,7 @@ docker() {
 synthetic_host_cleanup
 printf 'cleanup_completed\\n'
 `;
-    await writeFile(
-      join(directory, 'exercise.sh'),
-      script.replace('local args="$*" name="" role', 'local args="$*" name="" role'),
-    );
+    await writeFile(join(directory, 'exercise.sh'), script);
     const result = spawnSync(
       process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : '/bin/bash',
       ['--noprofile', '--norc', join(directory, 'exercise.sh').replaceAll('\\', '/')],

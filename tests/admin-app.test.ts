@@ -239,6 +239,41 @@ function formHeaders(cookie?: string, requestOrigin = origin) {
 }
 
 describe('private admin application', () => {
+  test.each([
+    { method: 'GET', url: '/login', accepted: 200, budget: 120 },
+    { method: 'POST', url: '/login', accepted: 303, budget: 30 },
+    { method: 'POST', url: '/mfa', accepted: 303, budget: 30 },
+  ] as const)('bounds $method $url independently', async ({ method, url, accepted, budget }) => {
+    const { app } = createTestApp();
+    const cookie =
+      'fcd_admin_session=' +
+      preauthenticationToken.reveal() +
+      '; fcd_admin_csrf=' +
+      preauthenticationCsrf.reveal();
+    const send = () =>
+      app.inject({
+        method,
+        url,
+        ...(method === 'GET'
+          ? {}
+          : {
+              headers: formHeaders(cookie),
+              payload:
+                url === '/login'
+                  ? 'loginName=synthetic-admin&password=synthetic-password'
+                  : 'code=012345&csrfToken=' + preauthenticationCsrf.reveal(),
+            }),
+      });
+
+    for (let index = 0; index < budget; index += 1) {
+      expect((await send()).statusCode).toBe(accepted);
+    }
+    const limited = await send();
+    expect(limited.statusCode).toBe(429);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    expect(limited.headers['cache-control']).toBe('no-store');
+  });
+
   test('serves login with restrictive browser security headers', async () => {
     const { app } = createTestApp();
     const response = await app.inject({ method: 'GET', url: '/login' });

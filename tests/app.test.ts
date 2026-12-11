@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 
 import type { FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { buildApp } from '../src/app.js';
 import { createSafeLogger } from '../src/logging.js';
@@ -31,7 +31,10 @@ async function injectMethodStatus(
   return response.statusCode;
 }
 
-function createTestApp(options?: { readonly rejectReceipt?: boolean }): {
+function createTestApp(options?: {
+  readonly rejectReceipt?: boolean;
+  readonly beforeReceipt?: () => Promise<void>;
+}): {
   readonly app: FastifyInstance;
   readonly received: NormalizedMetaEvent[][];
 } {
@@ -39,12 +42,12 @@ function createTestApp(options?: { readonly rejectReceipt?: boolean }): {
   const app = buildApp({
     metaAppSecret: 'test_app_secret',
     metaVerifyToken: 'test_verify_token',
-    receiptSink: (receipt) => {
+    receiptSink: async (receipt) => {
       if (options?.rejectReceipt === true) {
-        return Promise.reject(new Error('synthetic receipt failure'));
+        throw new Error('synthetic receipt failure');
       }
+      await options?.beforeReceipt?.();
       received.push([...receipt.events]);
-      return Promise.resolve();
     },
   });
   apps.push(app);
@@ -73,6 +76,106 @@ describe('Meta webhook HTTP boundary', () => {
     });
 
     expect(response.statusCode).toBe(403);
+  });
+
+  test('limits rejected verification attempts without blocking the correct verification challenge', async () => {
+    const { app } = createTestApp();
+    const verify = (token: string) =>
+      app.inject({
+        method: 'GET',
+        url:
+          '/webhooks/meta?hub.mode=subscribe&hub.verify_token=' +
+          token +
+          '&hub.challenge=987654321',
+      });
+
+    for (let index = 0; index < 30; index += 1) {
+      expect((await verify('synthetic_wrong_token')).statusCode).toBe(403);
+    }
+    const limited = await verify('synthetic_wrong_token');
+    expect(limited.statusCode).toBe(429);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    const verified = await verify('test_verify_token');
+    expect(verified.statusCode).toBe(200);
+    expect(verified.body).toBe('987654321');
+  });
+
+  test('asks Meta to retry when all signed receipt slots are busy', async () => {
+    const available = Promise.withResolvers<undefined>();
+    const processing = Promise.withResolvers<undefined>();
+    const overflowReachedSink = Promise.withResolvers<undefined>();
+    let pending = 0;
+    const { app, received } = createTestApp({
+      beforeReceipt: async () => {
+        pending += 1;
+        if (pending === 8) processing.resolve(undefined);
+        if (pending > 8) overflowReachedSink.resolve(undefined);
+        await available.promise;
+      },
+    });
+    const rawBody = '{"object":"synthetic"}';
+    const post = () =>
+      app.inject({
+        method: 'POST',
+        url: '/webhooks/meta',
+        headers: {
+          'content-type': 'application/json',
+          'x-hub-signature-256': sign(rawBody),
+        },
+        payload: rawBody,
+      });
+    const occupied = Promise.all(Array.from({ length: 8 }, () => post()));
+    let overflow: ReturnType<typeof post> | undefined;
+    try {
+      await processing.promise;
+      overflow = post();
+      const response = await Promise.race([overflow, overflowReachedSink.promise]);
+      expect(response?.statusCode).toBe(503);
+      expect(response?.headers['retry-after']).toBe('1');
+      expect(received).toHaveLength(0);
+    } finally {
+      available.resolve(undefined);
+      await Promise.all([occupied, overflow]);
+    }
+    expect(received).toHaveLength(8);
+    expect((await post()).statusCode).toBe(200);
+  });
+
+  test('limits rejected and signed POST traffic independently and accepts retries after the window', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+    const { app, received } = createTestApp();
+    const rawBody = '{"object":"synthetic"}';
+    const post = (signature: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/webhooks/meta',
+        headers: {
+          'content-type': 'application/json',
+          'x-hub-signature-256': signature,
+        },
+        payload: rawBody,
+      });
+    const verifiedSignature = sign(rawBody);
+
+    for (let index = 0; index < 100; index += 1) {
+      expect((await post('synthetic_invalid_signature')).statusCode).toBe(401);
+    }
+    const rejected = await post('synthetic_invalid_signature');
+    expect(rejected.statusCode).toBe(429);
+    expect(rejected.headers['retry-after']).toBe('1');
+    expect(received).toHaveLength(0);
+
+    for (let index = 0; index < 100; index += 1) {
+      expect((await post(verifiedSignature)).statusCode).toBe(200);
+    }
+    const limited = await post(verifiedSignature);
+    expect(limited.statusCode).toBe(503);
+    expect(limited.headers['retry-after']).toBe('1');
+    expect(received).toHaveLength(100);
+
+    clock.mockReturnValue(101_000);
+    expect((await post(verifiedSignature)).statusCode).toBe(200);
+    expect(received).toHaveLength(101);
   });
 
   test('verifies, parses, normalizes, and submits a valid event', async () => {
