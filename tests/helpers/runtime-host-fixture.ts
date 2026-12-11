@@ -4,6 +4,7 @@ import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+const syntheticSchemaRevision = '000021';
 const roles = [
   'webhook',
   'admin',
@@ -92,7 +93,7 @@ export async function writeRuntimeHostFixture(
       BACKUP_MONTHLY_RETENTION: '6',
       BACKUP_CALENDAR: '*-*-* 02:00:00 UTC',
       MAINTENANCE_CALENDAR: '*-*-* *:00/5:00 UTC',
-      OPS_SCHEMA_REVISION: '000019',
+      OPS_SCHEMA_REVISION: syntheticSchemaRevision,
     };
     await put('config/common.env', serialize(common));
     for (const role of resourceRoles.filter((role) => role !== 'migrate'))
@@ -307,7 +308,7 @@ export async function writeRuntimeHostFixture(
     );
     const settings: Record<string, string> = {
       FCD_SUPPORT_REVISION: revision,
-      FCD_SCHEMA_REVISION: '000019',
+      FCD_SCHEMA_REVISION: syntheticSchemaRevision,
       FCD_RUNTIME_PROJECT: project,
       FCD_RESTORE_PROJECT: restoreProject,
       FCD_POSTGRES_VOLUME: `${project}-postgres`,
