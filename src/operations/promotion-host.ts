@@ -701,9 +701,7 @@ function check(s: z.infer<typeof snapshot>, o: Options) {
   // The raw source/target membership and complete job capability checks above
   // precede this filtered base view. A foreign peer is never filtered away.
   const { scope: ignoredScope, ...targetNetwork } = target.network;
-  void ignoredScope;
   const { users: ignoredUsers, ...targetVolume } = target.volume;
-  void ignoredUsers;
   const c = target.postgres;
   const base = {
     volume: targetVolume,

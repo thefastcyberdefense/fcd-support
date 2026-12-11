@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
@@ -63,11 +63,17 @@ test('fresh host fixture supplies valid disabled runtime policy and distinct dat
     expect(existsSync(join(root, 'config/common.env'))).toBe(true);
     const common = environment(await readFile(join(root, 'config/common.env'), 'utf8'));
     const reply = environment(await readFile(join(root, 'config/reply.env'), 'utf8'));
+    const packagedSchemaRevision = (await readdir(new URL('../migrations/', import.meta.url)))
+      .map((name) => /^([0-9]{6})_[a-z0-9_]+\.ts$/u.exec(name)?.[1])
+      .filter((revision): revision is string => revision !== undefined)
+      .sort()
+      .at(-1);
+    expect(packagedSchemaRevision).toMatch(/^[0-9]{6}$/u);
     expect(loadOperationsConfig('reply', common).modelExecutionEnabled).toBe(false);
     expect(
       loadReplySettings({ ...common, ...reply, OPS_GIT_REVISION: 'b'.repeat(40) }, false)
         .schemaRevision,
-    ).toBe('000019');
+    ).toBe(packagedSchemaRevision);
     const source = new URL(
       await readFile(join(root, 'secrets/bootstrap/bootstrap-database'), 'utf8'),
     );
@@ -80,6 +86,7 @@ test('fresh host fixture supplies valid disabled runtime policy and distinct dat
     expect(reader.hostname === 'fcd-support-source-postgres').toBe(true);
     expect(target.hostname === 'fcd-support-restore-postgres').toBe(true);
     const settings = environment(await readFile(join(root, 'config/operations.env'), 'utf8'));
+    expect(settings.FCD_SCHEMA_REVISION).toBe(packagedSchemaRevision);
     expect(
       restoreTargetIdentitySchema.safeParse({
         projectName: settings.FCD_RESTORE_PROJECT,

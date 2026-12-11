@@ -1,8 +1,15 @@
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 
+import { normalizeMessengerWebhook } from '../../src/meta/normalize-messenger.js';
+import {
+  buildMessengerTextRequest,
+  readPreparedOutboundRequest,
+} from '../../src/outbound/outbound-request.js';
+import { PostgresReceiptStore } from '../../src/persistence/postgres-receipt-store.js';
 import type { OutboundDeploymentBounds } from '../../src/outbound/outbound-types.js';
 import type { ReviewerPrincipal } from '../../src/policy/policy-types.js';
 import { PostgresConversationEventProcessor } from '../../src/persistence/postgres-conversation-event-processor.js';
@@ -500,7 +507,7 @@ describe('PostgreSQL Messenger outbound echo correlation', () => {
       throw new Error('Both synthetic concurrent attempts must be authorized before dispatch');
     }
 
-    const results = await Promise.allSettled([
+    const results = await Promise.all([
       store.markDispatchStarted({
         attemptRef: firstAuthorized.attemptRef,
         leaseRef: firstClaim.leaseRef,
@@ -513,10 +520,12 @@ describe('PostgreSQL Messenger outbound echo correlation', () => {
       }),
     ]);
 
-    expect(results.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
-    expect(results.filter(({ status }) => status === 'rejected')).toMatchObject([
-      { reason: { name: 'PolicyIdempotencyConflictError' } },
-    ]);
+    expect(results.map(({ status }) => status).sort()).toEqual(['deferred', 'started']);
+    await expect(
+      pool.query(`select state from outbound_attempts order by state`),
+    ).resolves.toMatchObject({
+      rows: [{ state: 'abandoned_before_dispatch' }, { state: 'dispatch_started' }],
+    });
     await expect(
       pool.query(
         `select count(*)::int as count
@@ -567,10 +576,177 @@ describe('PostgreSQL Messenger outbound echo correlation', () => {
     ).resolves.toMatchObject({ rows: [{ hold_count: 0, state: 'authorized' }] });
   });
 
-  test('allows only one in-flight attempt and blocks later enqueue and send while its hold is open', async () => {
+  test.each([true, false])(
+    'correlates a Messenger echo after a timeout only with its own attempt reference (%s)',
+    async (matchesAttempt) => {
+      const started = await startIntent(await createIntent('timeout_with_echo'));
+      const store = new PostgresOutboundWorkStore(pool, syntheticPrivacyKeyring, bounds);
+      const request = buildMessengerTextRequest({
+        attemptRef: started.attemptRef,
+        channelAccountId: '15550000011',
+        recipient: '15550000012',
+        text: 'Synthetic timeout correlation.',
+        intentRef: started.intentRef,
+        maximumResponseBytes: 4096,
+        providerTimeoutMs: 8000,
+      });
+      expect(readPreparedOutboundRequest(request)?.body).toMatchObject({
+        message: { metadata: started.attemptRef },
+      });
+      const at = new Date(workAt.getTime() + bounds.providerTimeoutMs + 2);
+      await expect(
+        store.recordProviderResult({
+          attemptRef: started.attemptRef,
+          leaseRef: started.leaseRef,
+          completedAt: at,
+          result: { status: 'delivery_unknown', reasonCode: 'timeout' },
+        }),
+      ).resolves.toMatchObject({ intentState: 'delivery_unknown' });
+      expect(
+        await store.claimBatch({ claimedAt: at, workerRef: 'WORKER_TEST_timeout_no_retry' }),
+      ).toEqual([]);
+      const text = 'Synthetic signed-envelope test echo.';
+      const mid = 'META_MESSAGE_TEST_timeout_correlated';
+      const events = normalizeMessengerWebhook({
+        object: 'page',
+        entry: [
+          {
+            id: started.identity.channelAccountId,
+            time: at.getTime(),
+            messaging: [
+              {
+                sender: { id: started.identity.channelAccountId },
+                recipient: { id: started.identity.externalContactId },
+                timestamp: at.getTime(),
+                message: {
+                  mid,
+                  text,
+                  is_echo: true,
+                  metadata: matchesAttempt
+                    ? started.attemptRef
+                    : 'ATTEMPT_00000000-0000-4000-8000-000000000000',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      await new PostgresReceiptStore(pool, syntheticPrivacyKeyring).store({
+        events,
+        receivedAt: at,
+        payloadSha256: createHash('sha256').update(mid).digest('hex'),
+      });
+      const received = await pool.query<{ id: string }>(
+        `select id from webhook_events where external_message_id = $1`,
+        [mid],
+      );
+      const eventId = received.rows[0]?.id;
+      if (eventId === undefined) throw new Error('Missing synthetic echo event');
+      await expect(
+        new PostgresOutboundEchoCorrelation(pool).processBusinessEcho(eventId),
+      ).resolves.toEqual({ status: matchesAttempt ? 'self_echo' : 'human_pause_applied' });
+      await expect(
+        pool.query(`select state from outbound_intents where intent_ref = $1`, [started.intentRef]),
+      ).resolves.toMatchObject({ rows: [{ state: 'delivery_unknown' }] });
+      await expect(
+        pool.query(`select count(*)::int as pauses from human_pause_events`),
+      ).resolves.toMatchObject({ rows: [{ pauses: matchesAttempt ? 0 : 1 }] });
+    },
+  );
+
+  test('a definitely rejected Messenger attempt releases its hold before the scheduled retry', async () => {
+    const started = await startIntent(await createIntent('retry_rejected'));
+    const store = new PostgresOutboundWorkStore(pool, syntheticPrivacyKeyring, bounds);
+    const completedAt = new Date(workAt.getTime() + 2);
+    const retry = await store.recordProviderResult({
+      attemptRef: started.attemptRef,
+      completedAt,
+      leaseRef: started.leaseRef,
+      result: { reasonCode: 'provider_rejected', status: 'definitely_rejected' },
+    });
+    expect(retry).toMatchObject({ status: 'recorded', intentState: 'pending' });
+    const retryAt = new Date(completedAt.getTime() + bounds.retryBaseMs);
+    const [claim] = await store.claimBatch({
+      claimedAt: retryAt,
+      workerRef: 'WORKER_TEST_retry_echo',
+    });
+    if (claim === undefined) throw new Error('Missing retry claim');
+    expect(claim.intentRef).toBe(started.intentRef);
+    const authorized = await store.authorizeAttempt({
+      evaluatedAt: retryAt,
+      intentRef: claim.intentRef,
+      leaseRef: claim.leaseRef,
+    });
+    if (authorized.status !== 'authorized') throw new Error('Expected an authorized retry');
+    expect(authorized.attemptNumber).toBe(2);
+    await expect(
+      store.markDispatchStarted({
+        attemptRef: authorized.attemptRef,
+        leaseRef: claim.leaseRef,
+        startedAt: retryAt,
+      }),
+    ).resolves.toEqual({ status: 'started' });
+    await expect(
+      pool.query(`select state from outbound_echo_correlation_holds order by id`),
+    ).resolves.toMatchObject({ rows: [{ state: 'expired' }, { state: 'open' }] });
+  });
+
+  test('recovers an admitted staff echo after interruption during hold reconciliation', async () => {
+    const first = await createIntent('reconcile_first');
+    const second = await createIntent('reconcile_second', new Date(workAt.getTime() - 3_500_000));
+    const started = await startIntent(first);
+    const echo = await insertEcho(started, 'pending_staff', 'META_MESSAGE_TEST_pending_staff');
+    const expiry = new Date(workAt.getTime() + 1 + bounds.providerTimeoutMs);
+    await pool.query(
+      `update outbound_echo_correlation_holds
+       set state='expired', resolution_code='hold_expired', resolved_at=$1 where state='open'`,
+      [expiry],
+    );
+    const lease = await pool.query<{ lease_ref: string }>(
+      `select lease_ref from outbound_intents where intent_ref=$1`,
+      [second.intentRef],
+    );
+    const leaseRef = lease.rows[0]?.lease_ref;
+    if (leaseRef === undefined) throw new Error('Missing synthetic second lease');
+    const store = new PostgresOutboundWorkStore(pool, syntheticPrivacyKeyring, bounds);
+    await expect(
+      store.authorizeAttempt({
+        evaluatedAt: expiry,
+        intentRef: second.intentRef,
+        leaseRef,
+      }),
+    ).resolves.toEqual({
+      status: 'deferred',
+      reason: 'echo_correlation_hold',
+      nextAttemptAt: new Date(expiry.getTime() + 1000),
+    });
+    const retryAt = new Date(expiry.getTime() + 1000);
+    const [claim] = await store.claimBatch({
+      claimedAt: retryAt,
+      workerRef: 'WORKER_TEST_after_pending_staff',
+    });
+    if (claim === undefined) throw new Error('Missing deferred claim');
+    await expect(
+      pool.query('select outcome from webhook_event_applications where webhook_event_id=$1', [
+        echo,
+      ]),
+    ).resolves.toMatchObject({ rows: [{ outcome: 'business_echo_paused' }] });
+    await expect(
+      store.authorizeAttempt({
+        evaluatedAt: retryAt,
+        intentRef: claim.intentRef,
+        leaseRef: claim.leaseRef,
+      }),
+    ).resolves.toEqual({ status: 'denied', reason: 'pause_active' });
+  });
+
+  test('queues later replies and resumes after the prior Messenger echo hold expires', async () => {
     const first = await createIntent('guard_first');
     const second = await createIntent('guard_second', new Date(workAt.getTime() - 3_500_000));
-    await startIntent(first);
+    const started = await startIntent(first);
+    await acceptAttempt(started, 'META_MESSAGE_TEST_echo_guard_first');
+    const expiry = new Date(workAt.getTime() + 1 + bounds.providerTimeoutMs);
+    const store = new PostgresOutboundWorkStore(pool, syntheticPrivacyKeyring, bounds);
     const secondLease = await pool.query<{ readonly lease_ref: string }>(
       `select lease_ref from outbound_intents where intent_ref = $1`,
       [second.intentRef],
@@ -578,17 +754,21 @@ describe('PostgreSQL Messenger outbound echo correlation', () => {
     const leaseRef = secondLease.rows[0]?.lease_ref;
     if (leaseRef === undefined) throw new Error('Second synthetic intent was not leased');
     await expect(
-      new PostgresOutboundWorkStore(pool, syntheticPrivacyKeyring, bounds).authorizeAttempt({
+      store.authorizeAttempt({
         evaluatedAt: new Date(workAt.getTime() + 2),
         intentRef: second.intentRef,
         leaseRef,
       }),
-    ).resolves.toEqual({ reason: 'echo_correlation_hold', status: 'denied' });
+    ).resolves.toEqual({
+      nextAttemptAt: expiry,
+      reason: 'echo_correlation_hold',
+      status: 'deferred',
+    });
 
     const source = await insertSyntheticAppliedCustomerEvent(pool, {
       fixtureKey: 'outbound_echo_guard_enqueue_source',
       identity: first.identity,
-      messageText: 'Synthetic later source blocked by correlation hold.',
+      messageText: 'Synthetic later source during correlation hold.',
       occurredAt: new Date(workAt.getTime() + 3),
     });
     const draftRef = 'DRAFT_TEST_outbound_echo_guard_enqueue';
@@ -601,7 +781,7 @@ describe('PostgreSQL Messenger outbound echo correlation', () => {
         draftRef,
         source.eventId,
         source.conversationId,
-        'Synthetic later reply blocked by correlation hold.',
+        'Synthetic later reply during correlation hold.',
         new Date(workAt.getTime() + 7 * 86_400_000),
         'REQUEST_TEST_outbound_echo_guard_enqueue_draft',
         new Date(workAt.getTime() + 4),
@@ -613,11 +793,30 @@ describe('PostgreSQL Messenger outbound echo correlation', () => {
         evaluatedAt: new Date(workAt.getTime() + 5),
         requestKey: 'REQUEST_TEST_outbound_echo_guard_enqueue_intent',
       }),
-    ).resolves.toEqual({ reason: 'echo_correlation_hold', status: 'denied' });
+    ).resolves.toMatchObject({ status: 'created' });
     await expect(
       pool.query(
         `select count(*)::int as count from outbound_echo_correlation_holds where state = 'open'`,
       ),
     ).resolves.toMatchObject({ rows: [{ count: 1 }] });
+    const claims = await store.claimBatch({
+      claimedAt: expiry,
+      workerRef: 'WORKER_TEST_after_echo_expiry',
+    });
+    const claim = claims.find(({ intentRef }) => intentRef === second.intentRef);
+    if (claim === undefined) throw new Error('Missing deferred reply at hold expiry');
+    const authorized = await store.authorizeAttempt({
+      evaluatedAt: expiry,
+      intentRef: claim.intentRef,
+      leaseRef: claim.leaseRef,
+    });
+    if (authorized.status !== 'authorized') throw new Error('Expected a reply after expiry');
+    await expect(
+      store.markDispatchStarted({
+        attemptRef: authorized.attemptRef,
+        leaseRef: claim.leaseRef,
+        startedAt: expiry,
+      }),
+    ).resolves.toEqual({ status: 'started' });
   });
 });

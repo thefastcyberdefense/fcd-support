@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
+import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 
 import { noopSafeLogger, type SafeLogger } from '../logging.js';
@@ -584,6 +585,15 @@ export function buildAdminApp(options: BuildAdminAppOptions): FastifyInstance {
 
   app.setErrorHandler(async (error, request, reply) => {
     if (
+      typeof error === 'object' &&
+      error !== null &&
+      'statusCode' in error &&
+      error.statusCode === 429
+    ) {
+      const nonce = nonceSource();
+      return html(reply, nonce, renderSafeErrorPage(nonce, 429), 429);
+    }
+    if (
       error instanceof PolicyAuthorizationError ||
       error instanceof PolicyOwnerAuthorizationError ||
       error instanceof AdminIdentityNotAuthorizedError
@@ -716,12 +726,12 @@ export function buildAdminApp(options: BuildAdminAppOptions): FastifyInstance {
 
   app.get('/', async (_request, reply) => redirect(reply, '/knowledge'));
 
-  app.get('/login', async (_request, reply) => {
+  async function loginPage(_request: FastifyRequest, reply: FastifyReply) {
     const nonce = nonceSource();
     return html(reply, nonce, renderLoginPage(nonce));
-  });
+  }
 
-  app.post('/login', async (request, reply) => {
+  async function submitLogin(request: FastifyRequest, reply: FastifyReply) {
     if (!exactOrigin(request, options.origin)) {
       const nonce = nonceSource();
       return html(reply, nonce, renderSafeErrorPage(nonce, 403), 403);
@@ -751,7 +761,7 @@ export function buildAdminApp(options: BuildAdminAppOptions): FastifyInstance {
       cookie(csrfCookieName, result.csrfToken.reveal(), options.secureCookie, false),
     ]);
     return redirect(reply, '/mfa');
-  });
+  }
 
   app.get('/mfa', async (request, reply) => {
     const cookies = parseCookies(request.headers.cookie);
@@ -763,7 +773,7 @@ export function buildAdminApp(options: BuildAdminAppOptions): FastifyInstance {
     return html(reply, nonce, renderMfaPage(nonce, csrfToken));
   });
 
-  app.post('/mfa', async (request, reply) => {
+  async function submitMfa(request: FastifyRequest, reply: FastifyReply) {
     if (!exactOrigin(request, options.origin)) {
       const nonce = nonceSource();
       return html(reply, nonce, renderSafeErrorPage(nonce, 403), 403);
@@ -817,6 +827,15 @@ export function buildAdminApp(options: BuildAdminAppOptions): FastifyInstance {
       cookie(csrfCookieName, result.csrfToken.reveal(), options.secureCookie, false),
     ]);
     return redirect(reply, '/knowledge');
+  }
+
+  // The deployed owner-only Unix socket does not supply a client IP. Give each
+  // authentication route its own bounded budget without trusting request metadata.
+  app.register(rateLimit, { global: false, cache: 1, keyGenerator: () => 'admin' });
+  app.after(() => {
+    app.get('/login', { config: { rateLimit: { max: 120, timeWindow: 10_000 } } }, loginPage);
+    app.post('/login', { config: { rateLimit: { max: 30, timeWindow: 10_000 } } }, submitLogin);
+    app.post('/mfa', { config: { rateLimit: { max: 30, timeWindow: 10_000 } } }, submitMfa);
   });
 
   app.post('/logout', async (request, reply) => {

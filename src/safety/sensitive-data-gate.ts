@@ -103,7 +103,7 @@ const recognizers: readonly Recognizer[] = [
     category: 'credential_file',
     alwaysBlock: true,
     expression:
-      /\bcredential(?:s)?\s+file\b\s*(?::|=|\bis\b)\s*[^\s,;]{3,256}|\b(?:credentials|service[-_ ]account)\.(?:json|ya?ml)\b|\b(?:id_rsa|id_ed25519)\b|(?:^|[\s/\\])\.env(?:\.[\w.-]+)?\b/giu,
+      /\bcredential(?:s)?\s+file\b\s*(?::|=|\bis\b)\s*[^\s,;]{3,256}|\b(?:credentials|service[-_ ]account)\.(?:json|ya?ml)\b|\b(?:id_rsa|id_ed25519)\b|(?<![\w.])\.env(?:\.[\w.-]+)?\b/giu,
   },
   {
     category: 'sensitive_incident_evidence',
@@ -112,6 +112,41 @@ const recognizers: readonly Recognizer[] = [
       /\b(?:memory\s+dump|core\s+dump|packet\s+capture|pcap|forensic\s+(?:archive|evidence|log)|incident\s+evidence)\b/giu,
   },
 ] as const;
+
+const evidenceTopic = '(?:pcap|packet capture|forensic evidence|incident evidence)';
+const credentialFileName = String.raw`(?:\.env|id_rsa|id_ed25519)`;
+const credentialFileTopic = '(?:' + credentialFileName + '|\x60' + credentialFileName + '\x60)';
+const topicOnlyQuestions = [
+  new RegExp(
+    String.raw`^what is (?:an? )?(?:${evidenceTopic}|${credentialFileTopic})(?: file)?\?$`,
+    'iu',
+  ),
+  new RegExp(String.raw`^(?:can|could) you (?:analyze|review) (?:an? )?${evidenceTopic}\?$`, 'iu'),
+  new RegExp(
+    String.raw`^do you (?:offer|provide) ${evidenceTopic} (?:analysis|handling|collection)(?: services)?\?$`,
+    'iu',
+  ),
+  new RegExp(
+    String.raw`^(?:how|where) (?:can|should|do) i (?:send|share|submit) (?:an? )?${evidenceTopic}(?: securely)?\?$`,
+    'iu',
+  ),
+  new RegExp(
+    String.raw`^(?:how|where) (?:can|should|do) i (?:protect|store|secure) (?:an? |my )?${credentialFileTopic}(?: file)?\?$`,
+    'iu',
+  ),
+  /^do you analy[sz]e (?:pcap|packet capture) files?(?: from an attack)?\?$/iu,
+  /^my \.env file was pushed to github, what should i do\?$/iu,
+  /^someone copied my (?:id_rsa|id_ed25519), how do i rotate it\?$/iu,
+  /^(?:pcap|packet capture) বিশ্লেষণ (?:করেন|করতে পারবেন) কি\?$/iu,
+] as const;
+
+// Validate each character in its original context before removing it for matching.
+const banglaJoiner =
+  /(?<=[\p{Script_Extensions=Bengali}&&[\p{L}\p{M}]])[\u200c\u200d](?=[\p{Script_Extensions=Bengali}&&[\p{L}\p{M}]])/gv;
+const emojiJoiner =
+  /(?<=\p{Extended_Pictographic}\ufe0f?\p{Emoji_Modifier}?)\u200d(?=\p{Extended_Pictographic})/gu;
+const softHyphenatedWord =
+  /(?<![\p{L}\p{M}\p{N}_@/\\=.-])\p{L}+(?:\u00ad\p{L}+)+(?![\p{L}\p{M}\p{N}_@/\\=-]|\.[\p{L}\p{N}])/gu;
 
 const categoryOrder = new Map<SensitiveDataCategory, number>(
   sensitiveDataCategories.map((category, index) => [category, index]),
@@ -175,8 +210,18 @@ function blocked(
 }
 
 function findMatches(value: string): readonly SensitiveMatch[] {
+  // A complete question made only of known words cannot include an evidence value.
+  // Keep credential and evidence matches for all other text, including questions with pasted data.
+  const topicOnly = topicOnlyQuestions.some((question) => question.test(value));
   const candidates: SensitiveMatch[] = [];
   for (const recognizer of recognizers) {
+    if (
+      topicOnly &&
+      (recognizer.category === 'credential_file' ||
+        recognizer.category === 'sensitive_incident_evidence')
+    ) {
+      continue;
+    }
     for (const match of value.matchAll(recognizer.expression)) {
       if (match[0].length === 0) continue;
       candidates.push({
@@ -242,17 +287,19 @@ export function inspectSensitiveText(
     return blocked(language, 'excessive_input');
   }
 
-  const normalized = input
-    .normalize('NFKC')
-    .replaceAll(/\r\n|[\r\n\t]/gu, ' ')
-    .replaceAll(/\s+/gu, ' ')
-    .trim();
-  if (Array.from(normalized).length > policy.maximumInputCodePoints) {
+  const compatible = input.normalize('NFKC');
+  if (Array.from(compatible).length > policy.maximumInputCodePoints) {
     return blocked(language, 'excessive_input');
   }
-  if (/[\p{Cc}\p{Cf}]/u.test(normalized)) {
+  const withoutFormatting = compatible
+    .replaceAll(/[\r\n\t]/gu, ' ')
+    .replaceAll(banglaJoiner, '')
+    .replaceAll(emojiJoiner, '')
+    .replaceAll(softHyphenatedWord, (word) => word.replaceAll('\u00ad', ''));
+  if (/[\p{Cc}\p{Cf}]/u.test(withoutFormatting)) {
     return blocked(language, 'malformed_unicode');
   }
+  const normalized = withoutFormatting.normalize('NFKC').replaceAll(/\s+/gu, ' ').trim();
 
   const matches = findMatches(normalized);
   if (matches.length === 0) {

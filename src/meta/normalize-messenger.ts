@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { z } from 'zod';
 
+import { isMessengerEchoReference } from './messenger-echo-reference.js';
 import type { NormalizedMediaAttachment, NormalizedMetaEvent } from './normalized-event.js';
 
 const attachmentSchema = z
@@ -24,6 +25,7 @@ const messagingEventSchema = z
       .object({
         attachments: z.array(attachmentSchema).max(19).optional(),
         is_echo: z.boolean().optional(),
+        metadata: z.unknown().optional(),
         mid: z.string(),
         text: z.string().optional(),
       })
@@ -208,6 +210,9 @@ export function normalizeMessengerWebhook(payload: unknown): readonly Normalized
           idempotencyKey: `messenger:message:${entry.id}:${message.mid}`,
           occurredAt,
           text,
+          ...(messagingEvent.sender.id === entry.id && isMessengerEchoReference(message.metadata)
+            ? { messengerEchoAttemptRef: message.metadata }
+            : {}),
         });
       } else {
         events.push({

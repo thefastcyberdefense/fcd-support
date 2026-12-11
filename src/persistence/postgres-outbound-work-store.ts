@@ -6,6 +6,7 @@ import { z } from 'zod';
 import {
   consentCategoryForOutboundPurpose,
   evaluateOutboundEligibility,
+  META_RESPONSE_WINDOW_MS,
   type FixedTemplateEligibilitySource,
   type OutboundEligibility,
   type OutboundEligibilityReason,
@@ -26,7 +27,10 @@ import type {
 } from '../outbound/outbound-types.js';
 import { createIdentityHmac, requirePrivacyHmacKeyring } from '../policy/privacy-identity.js';
 import type { PrivacyHmacKeyring } from '../policy/policy-types.js';
-import { resolvePendingMessengerEchoes } from './postgres-outbound-echo-correlation.js';
+import {
+  PostgresOutboundEchoCorrelation,
+  resolvePendingMessengerEchoes,
+} from './postgres-outbound-echo-correlation.js';
 import {
   PolicyIdempotencyConflictError,
   PolicyRecordNotFoundError,
@@ -117,13 +121,18 @@ export type AuthorizeAttemptResult =
     }
   | { readonly attemptNumber: number; readonly attemptRef: string; readonly status: 'duplicate' }
   | {
+      readonly nextAttemptAt: Date;
+      readonly reason: 'limit_exhausted' | 'echo_correlation_hold';
+      readonly status: 'deferred';
+    }
+  | {
       readonly reason:
         Exclude<OutboundEligibilityReason, 'allowed'> | 'lease_invalid' | 'limit_exhausted';
       readonly status: 'denied';
     };
 
 export interface DispatchStartResult {
-  readonly status: 'duplicate' | 'started';
+  readonly status: 'canceled' | 'deferred' | 'duplicate' | 'started';
 }
 
 export type RecordProviderResultResult =
@@ -243,6 +252,24 @@ interface RateScope {
   readonly windowStartedAt: Date;
 }
 
+interface IntentDeadlineContext {
+  readonly activeClientReviewAt: Date | null;
+  readonly lastCustomerMessageAt: Date | null;
+  readonly retentionDeadline: Date;
+}
+
+interface EvaluatedIntent {
+  readonly eligibility: OutboundEligibility;
+  readonly limits: IntentDeadlineContext;
+}
+
+const temporaryRateWindowKinds = new Set<RateScope['kind']>([
+  'contact_15_minute',
+  'whatsapp_account_1_minute',
+  'messenger_account_1_minute',
+  'global_1_minute',
+]);
+
 const escalationReasons = new Set([
   'active_review_overdue',
   'consent_missing',
@@ -310,6 +337,10 @@ export class PostgresOutboundWorkStore {
 
   public async claimBatch(inputValue: unknown): Promise<readonly ClaimedOutboundIntent[]> {
     const input = claimSchema.parse(inputValue);
+    await new PostgresOutboundEchoCorrelation(this.pool).resolveExpiredHolds({
+      evaluatedAt: input.claimedAt,
+      limit: this.deploymentBounds.workerBatchSize,
+    });
     return withBoundedTransaction(this.pool, async (client) => {
       if (await recoveryHeld(client)) return [];
       const policy = await this.loadEffectivePolicy(client, input.claimedAt);
@@ -388,12 +419,34 @@ export class PostgresOutboundWorkStore {
         return { reason: 'policy_unavailable', status: 'denied' };
       }
       const authority = await this.lockAuthority(client, intent);
-      const eligibility = await this.evaluateIntent(client, intent, authority, input.evaluatedAt);
+      const { eligibility, limits } = await this.evaluateIntent(
+        client,
+        intent,
+        authority,
+        input.evaluatedAt,
+      );
       if (!eligibility.eligible) {
         await this.cancelForEligibility(client, intent, input.evaluatedAt, eligibility.reason);
         return { reason: eligibility.reason, status: 'denied' };
       }
 
+      const echoHoldUntil = await this.messengerHoldUntil(client, intent, input.evaluatedAt);
+      if (echoHoldUntil !== null) {
+        const nextAttemptAt = echoHoldUntil > input.evaluatedAt ? echoHoldUntil : input.evaluatedAt;
+        const deadline = this.deferralDeadlineReason(nextAttemptAt, intent.message_kind, limits);
+        if (deadline !== null) {
+          await this.cancelForEligibility(client, intent, input.evaluatedAt, deadline);
+          return { reason: deadline, status: 'denied' };
+        }
+        await this.returnIntentToPending(
+          client,
+          { attempt_count: intent.attempt_count, intent_id: intent.id },
+          nextAttemptAt,
+          false,
+          input.evaluatedAt,
+        );
+        return { nextAttemptAt, reason: 'echo_correlation_hold', status: 'deferred' };
+      }
       const scopes = this.rateScopes(
         intent,
         authority.contact_id,
@@ -408,12 +461,40 @@ export class PostgresOutboundWorkStore {
           [scope.lockKey],
         );
       }
+      const blockedScopes: { readonly scope: RateScope; readonly used: number }[] = [];
       for (const scope of scopes) {
         const used = await this.rateCount(client, scope, input.evaluatedAt);
         if (used >= scope.limit) {
-          await this.failForLimit(client, intent, input.evaluatedAt);
-          return { reason: 'limit_exhausted', status: 'denied' };
+          blockedScopes.push({ scope, used });
         }
+      }
+      if (blockedScopes.length > 0) {
+        const nextAttemptAt = await this.resolveTemporaryRateDeferral(
+          client,
+          blockedScopes,
+          input.evaluatedAt,
+        );
+        if (
+          nextAttemptAt !== null &&
+          this.deferralDeadlineReason(nextAttemptAt, intent.message_kind, limits) === null
+        ) {
+          await this.returnIntentToPending(
+            client,
+            { attempt_count: intent.attempt_count, intent_id: intent.id },
+            nextAttemptAt,
+            false,
+            input.evaluatedAt,
+          );
+          await client.query(
+            `update outbound_intents set rate_limit_deferral_count = rate_limit_deferral_count + 1,
+               first_rate_limit_deferred_at = coalesce(first_rate_limit_deferred_at, $2)
+             where id = $1`,
+            [intent.id, input.evaluatedAt],
+          );
+          return { nextAttemptAt, reason: 'limit_exhausted', status: 'deferred' };
+        }
+        await this.failForLimit(client, intent, input.evaluatedAt);
+        return { reason: 'limit_exhausted', status: 'denied' };
       }
       for (const scope of scopes) {
         await client.query(
@@ -520,19 +601,34 @@ export class PostgresOutboundWorkStore {
       ) {
         throw new PolicyIdempotencyConflictError();
       }
-      const openHold = await client.query(
-        `select 1 from outbound_echo_correlation_holds
-         where conversation_id = $1 and state = 'open'`,
-        [row.conversation_id],
-      );
-      if (openHold.rowCount !== 0) throw new PolicyIdempotencyConflictError();
       const intent = await this.lockIntent(client, row.intent_ref);
       if (intent === undefined) throw new PolicyIdempotencyConflictError();
       const policy = await this.loadEffectivePolicy(client, input.startedAt);
       if (policy?.id !== row.policy_version_id) throw new PolicyIdempotencyConflictError();
       const authority = await this.lockAuthority(client, intent);
-      if (!(await this.evaluateIntent(client, intent, authority, input.startedAt)).eligible)
-        throw new PolicyIdempotencyConflictError();
+      const { eligibility, limits } = await this.evaluateIntent(
+        client,
+        intent,
+        authority,
+        input.startedAt,
+      );
+      if (!eligibility.eligible) throw new PolicyIdempotencyConflictError();
+      const echoHoldUntil = await this.messengerHoldUntil(client, intent, input.startedAt);
+      if (echoHoldUntil !== null) {
+        const nextAttemptAt = echoHoldUntil > input.startedAt ? echoHoldUntil : input.startedAt;
+        await client.query(
+          `update outbound_attempts set state = 'abandoned_before_dispatch',
+             outcome_code = 'aborted_before_dispatch', finished_at = $2 where id = $1`,
+          [row.id, input.startedAt],
+        );
+        const deadline = this.deferralDeadlineReason(nextAttemptAt, intent.message_kind, limits);
+        if (deadline !== null) {
+          await this.cancelForEligibility(client, intent, input.startedAt, deadline);
+          return { status: 'canceled' };
+        }
+        await this.returnIntentToPending(client, row, nextAttemptAt, false, input.startedAt);
+        return { status: 'deferred' };
+      }
       await client.query(
         `update outbound_attempts set state = 'dispatch_started', dispatch_started_at = $2
          where id = $1`,
@@ -642,6 +738,16 @@ export class PostgresOutboundWorkStore {
         return { intentState: 'delivery_unknown', status: 'recorded' };
       }
 
+      if (row.channel === 'messenger') {
+        await client.query(
+          `update outbound_echo_correlation_holds
+           set state = 'expired', resolution_code = 'hold_expired',
+               resolved_at = greatest(created_at, $2)
+           where attempt_id = $1 and state = 'open'`,
+          [row.id, input.completedAt],
+        );
+        messengerConversationId = row.conversation_id;
+      }
       const policy = await this.loadPolicyById(client, row.policy_version_id);
       const rejected = await client.query<{ readonly count: number }>(
         `select count(*)::int as count from outbound_attempts
@@ -845,8 +951,17 @@ export class PostgresOutboundWorkStore {
     intent: IntentRow,
     authority: AuthorityRow,
     evaluatedAt: Date,
-  ): Promise<OutboundEligibility> {
-    if (await recoveryHeld(client)) return { eligible: false, reason: 'restore_quarantined' };
+  ): Promise<EvaluatedIntent> {
+    if (await recoveryHeld(client)) {
+      return {
+        eligibility: { eligible: false, reason: 'restore_quarantined' },
+        limits: {
+          activeClientReviewAt: null,
+          lastCustomerMessageAt: null,
+          retentionDeadline: intent.retention_deadline,
+        },
+      };
+    }
     const retention = await client.query<RetentionRow>(
       `select lifecycle_class, relationship_status, expires_at, next_active_review_at
        from conversation_retention_states where conversation_id = $1`,
@@ -890,12 +1005,6 @@ export class PostgresOutboundWorkStore {
        for share of application`,
       [intent.conversation_id, evaluatedAt],
     );
-    const hold = await client.query<{ readonly expires_at: Date }>(
-      `select expires_at from outbound_echo_correlation_holds
-       where conversation_id = $1 and state = 'open' and expires_at > $2
-       order by expires_at desc, id desc limit 1 for update`,
-      [intent.conversation_id, evaluatedAt],
-    );
     const privacy = await client.query<{ readonly open: boolean }>(
       `select exists (
          select 1 from privacy_requests where contact_id = $1
@@ -928,7 +1037,7 @@ export class PostgresOutboundWorkStore {
       activeClientReviewAt,
       channel: intent.channel,
       channelAccountId: intent.channel_account_id,
-      echoHoldUntil: hold.rows[0]?.expires_at ?? null,
+      echoHoldUntil: null,
       evaluatedAt,
       globalSuppressed: suppression.globalSuppressed,
       identityDeleted: suppression.identityDeleted,
@@ -941,6 +1050,11 @@ export class PostgresOutboundWorkStore {
       retentionDeadline: minimumDate(intent.retention_deadline, currentRetentionDeadline),
       scopedSuppressed: suppression.scopedSuppressed,
     } as const;
+    const limits: IntentDeadlineContext = {
+      activeClientReviewAt,
+      lastCustomerMessageAt: common.lastCustomerMessageAt,
+      retentionDeadline: common.retentionDeadline,
+    };
     if (intent.message_kind === 'support_text') {
       const supportSource: SupportTextEligibilitySource = {
         contentErased:
@@ -953,16 +1067,20 @@ export class PostgresOutboundWorkStore {
         requestedLocale: 'en_US',
         source: supportSource,
       });
-      if (!eligibility.eligible) return eligibility;
+      if (!eligibility.eligible) return { eligibility, limits };
       const maximumCodePoints =
         intent.channel === 'messenger'
           ? MESSENGER_TEXT_MAX_CODE_POINTS
           : WHATSAPP_TEXT_MAX_CODE_POINTS;
-      return source?.answer_text !== null &&
-        source?.answer_text !== undefined &&
-        Array.from(source.answer_text).length <= maximumCodePoints
-        ? eligibility
-        : { eligible: false, reason: 'template_required' };
+      return {
+        eligibility:
+          source?.answer_text !== null &&
+          source?.answer_text !== undefined &&
+          Array.from(source.answer_text).length <= maximumCodePoints
+            ? eligibility
+            : { eligible: false, reason: 'template_required' },
+        limits,
+      };
     }
     const templateSource: FixedTemplateEligibilitySource = {
       active: source?.source_state === 'active',
@@ -975,11 +1093,14 @@ export class PostgresOutboundWorkStore {
       ready: source !== undefined,
       variableCount: source?.variable_count ?? -1,
     };
-    return evaluateOutboundEligibility({
-      ...common,
-      requestedLocale: templateSource.locale,
-      source: templateSource,
-    });
+    return {
+      eligibility: evaluateOutboundEligibility({
+        ...common,
+        requestedLocale: templateSource.locale,
+        source: templateSource,
+      }),
+      limits,
+    };
   }
 
   private async loadDispatchMaterial(
@@ -1154,6 +1275,99 @@ export class PostgresOutboundWorkStore {
         : [scope.kind, scope.scopeKey, lowerBound, evaluatedAt],
     );
     return selected.rows[0]?.count ?? 0;
+  }
+
+  private deferralDeadlineReason(
+    nextAttemptAt: Date,
+    messageKind: OutboundMessageKind,
+    limits: IntentDeadlineContext,
+  ): 'active_review_overdue' | 'retention_expired' | 'template_required' | null {
+    const nextMs = nextAttemptAt.getTime();
+    if (limits.activeClientReviewAt !== null && nextMs >= limits.activeClientReviewAt.getTime()) {
+      return 'active_review_overdue';
+    }
+    if (nextMs >= limits.retentionDeadline.getTime()) return 'retention_expired';
+    if (
+      messageKind === 'support_text' &&
+      (limits.lastCustomerMessageAt === null ||
+        nextMs - limits.lastCustomerMessageAt.getTime() > META_RESPONSE_WINDOW_MS)
+    ) {
+      return 'template_required';
+    }
+    return null;
+  }
+
+  private async messengerHoldUntil(
+    client: pg.PoolClient,
+    intent: IntentRow,
+    evaluatedAt: Date,
+  ): Promise<Date | null> {
+    if (intent.channel !== 'messenger') return null;
+    const hold = await client.query<{ readonly expires_at: Date }>(
+      `select expires_at from outbound_echo_correlation_holds
+       where conversation_id = $1 and state = 'open' for update`,
+      [intent.conversation_id],
+    );
+    const expiresAt = hold.rows[0]?.expires_at ?? null;
+    if (expiresAt !== null && expiresAt > evaluatedAt) return expiresAt;
+
+    // A second worker can see the closed hold before its queued echoes are applied.
+    const pending = await client.query<{ readonly present: boolean }>(
+      `select exists (
+         select 1 from webhook_events as event
+         join channel_identities as identity
+           on identity.channel = event.channel
+          and identity.channel_account_id = event.channel_account_id
+          and identity.external_contact_id = event.contact_id
+         where identity.id = $1
+           and event.channel = 'messenger'
+           and event.admission_outcome = 'pending'
+           and event.event_kind = 'business_message_echo'
+           and not exists (
+             select 1 from webhook_event_applications where webhook_event_id = event.id
+           )
+       ) as present`,
+      [intent.channel_identity_id],
+    );
+    return pending.rows[0]?.present === true ? addMilliseconds(evaluatedAt, 1000) : expiresAt;
+  }
+
+  private async resolveTemporaryRateDeferral(
+    client: pg.PoolClient,
+    blockedScopes: readonly { readonly scope: RateScope; readonly used: number }[],
+    evaluatedAt: Date,
+  ): Promise<Date | null> {
+    let latestUnlockMs = 0;
+    for (const { scope, used } of blockedScopes) {
+      if (!temporaryRateWindowKinds.has(scope.kind)) return null;
+      const duration = scope.windowEndedAt.getTime() - scope.windowStartedAt.getTime();
+      const lowerBound = addMilliseconds(evaluatedAt, -duration);
+      const excess = used - scope.limit + 1;
+      if (excess <= 0) continue;
+      const selected = await client.query<{
+        readonly reservation_count: number;
+        readonly window_started_at: Date;
+      }>(
+        `select window_started_at, reservation_count
+         from outbound_rate_windows
+         where window_kind = $1 and scope_key is not distinct from $2
+           and window_started_at > $3 and window_started_at <= $4
+         order by window_started_at asc, id asc`,
+        [scope.kind, scope.scopeKey, lowerBound, evaluatedAt],
+      );
+      let freed = 0;
+      let unlockAt: Date | null = null;
+      for (const row of selected.rows) {
+        freed += row.reservation_count;
+        if (freed >= excess) {
+          unlockAt = addMilliseconds(row.window_started_at, duration);
+          break;
+        }
+      }
+      if (unlockAt === null || unlockAt.getTime() <= evaluatedAt.getTime()) return null;
+      if (unlockAt.getTime() > latestUnlockMs) latestUnlockMs = unlockAt.getTime();
+    }
+    return latestUnlockMs > evaluatedAt.getTime() ? new Date(latestUnlockMs) : null;
   }
 
   private async failForLimit(

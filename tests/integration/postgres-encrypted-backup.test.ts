@@ -193,7 +193,7 @@ test.skipIf(process.env.RUN_ENCRYPTED_BACKUP_TESTS !== 'synthetic-operations-too
         recipientFile,
         manifestHmacFile,
         gitRevision: 'a'.repeat(40),
-        schemaRevision: '000019',
+        schemaRevision: '000021',
         backupClass: 'pre_migration' as const,
         now: new Date('2030-01-01T00:00:00.000Z'),
         timeoutMilliseconds: 10000,
@@ -270,7 +270,6 @@ test.skipIf(process.env.RUN_ENCRYPTED_BACKUP_TESTS !== 'synthetic-operations-too
       ).toEqual({ status: 'verified' });
       const store = new PostgresOperationsStore(database.pool);
       const { signature: _signature, ...catalog } = manifest;
-      void _signature;
       await store.recordBackup({ ...catalog, createdAt: new Date(manifest.createdAt) });
       await store.recordBackup({
         ...catalog,
@@ -322,7 +321,7 @@ test.skipIf(process.env.RUN_ENCRYPTED_BACKUP_TESTS !== 'synthetic-operations-too
         BACKUP_ARCHIVE_DIRECTORY: archiveDirectory,
         BACKUP_TMPFS_DIRECTORY: temporaryDirectory,
         OPS_GIT_REVISION: 'a'.repeat(40),
-        OPS_SCHEMA_REVISION: '000019',
+        OPS_SCHEMA_REVISION: '000021',
         OPS_DATABASE_SYSTEM_IDENTIFIER: expectedDatabaseIdentity.systemIdentifier,
         OPS_DATABASE_NAME: expectedDatabaseIdentity.databaseName,
       };
@@ -561,7 +560,7 @@ test.skipIf(process.env.RUN_ENCRYPTED_BACKUP_TESTS !== 'synthetic-operations-too
         signingKey,
         archiveDirectory,
         sourceRevision: 'a'.repeat(40),
-        schemaRevision: '000019',
+        schemaRevision: '000021',
         now: checkpointAt,
         timeoutMilliseconds: 10000,
         maximumRows: 100,
@@ -578,7 +577,7 @@ test.skipIf(process.env.RUN_ENCRYPTED_BACKUP_TESTS !== 'synthetic-operations-too
         recipientFile,
         manifestHmacFile,
         gitRevision: 'a'.repeat(40),
-        schemaRevision: '000019',
+        schemaRevision: '000021',
         timeoutMilliseconds: 10000,
       };
       const dailyFirst = await runScheduledBackup(database.pool, {

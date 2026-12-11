@@ -1,12 +1,12 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import { reapChildProcesses, waitForExit } from './helpers/process-lifecycle.js';
 
 const bash = process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : '/bin/bash';
-const scriptPath = resolve('scripts/test-health-stdio-docker.sh').replaceAll('\\', '/');
+const scriptPath = './scripts/test-health-stdio-docker.sh';
 const imageId = `sha256:${'b'.repeat(64)}`;
 const revision = 'a'.repeat(40);
 const postgresImage =
@@ -34,7 +34,12 @@ async function runBoundedHarness(
   const child = spawn(bash, args, {
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
-    env,
+    env: {
+      ...env,
+      FCD_TEST_DOCKER_NODE: process.execPath.replaceAll('\\', '/'),
+      FCD_TEST_DOCKER_TEMP: tmpdir().replaceAll('\\', '/'),
+      FCD_TEST_DOCKER_SYSTEM_ROOT: (process.env.SystemRoot ?? 'C:\\Windows').replaceAll('\\', '/'),
+    },
   });
   children.push(child);
   let stdout = '';
@@ -70,7 +75,6 @@ async function createHermeticDockerFixture(mode: string) {
 
   const statePosix = stateDir.replaceAll('\\', '/');
   const mockJsPath = join(root, 'fake-docker.mjs').replaceAll('\\', '/');
-  const nodePosix = process.execPath.replaceAll('\\', '/');
 
   await writeFile(
     mockJsPath,
@@ -378,13 +382,12 @@ process.exit(1);
     { mode: 0o600 },
   );
 
-  const osTmpPosix = tmpdir().replaceAll('\\', '/');
-  const sysRootPosix = (process.env.SystemRoot ?? 'C:\\Windows').replaceAll('\\', '/');
   await writeFile(
     join(bin, 'docker'),
     `#!/bin/bash
-export SystemRoot='${sysRootPosix}' TEMP='${osTmpPosix}' TMP='${osTmpPosix}'
-exec '${nodePosix}' '${mockJsPath}' "$@"
+export SystemRoot="$FCD_TEST_DOCKER_SYSTEM_ROOT" TEMP="$FCD_TEST_DOCKER_TEMP" TMP="$FCD_TEST_DOCKER_TEMP"
+cd -- "\${0%/*}/.." || exit 1
+exec "$FCD_TEST_DOCKER_NODE" ./fake-docker.mjs "$@"
 `,
     { mode: 0o700 },
   );
@@ -741,7 +744,9 @@ describe('scripts/test-health-stdio-docker.sh harness controls', () => {
         '--noprofile',
         '--norc',
         '-c',
-        `set -Eeuo pipefail; source "${scriptPath}"; precreation_passed=0; workdir="${workPosix}"; state_base="${workPosix}"; register_traps; false`,
+        `set -Eeuo pipefail; source "${scriptPath}"; precreation_passed=0; workdir="$1"; state_base="$1"; register_traps; false`,
+        'synthetic-health-harness',
+        workPosix,
       ],
       {
         PATH: f.bin + delimiter + (process.env.PATH ?? process.env.Path ?? ''),

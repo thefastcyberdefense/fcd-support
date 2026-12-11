@@ -44,6 +44,44 @@ closed as abandoned before dispatch. A dispatch-started attempt becomes
 delivery unknown and creates one content-free escalation. Never manually change
 intent/attempt rows or requeue an unknown delivery.
 
+## Temporary Deferral
+
+When an eligible reply reaches a rolling 15-minute contact limit or a
+one-minute channel-account or global limit, the worker returns it to pending
+until the latest applicable slot opens. This does not start an attempt or
+reserve quota. A daily cap, or a wake time that would miss the retention,
+active-client review, or provider response window, ends the intent with
+`limit_exhausted`. Wake-up repeats every eligibility and quota check, including
+human takeover and privacy. Providers' definite rejections continue to follow
+their separate bounded retry policy.
+
+PostgreSQL stores the first temporary rate-limit deferral time and count on the
+intent alongside its pending wake time. The worker records the aggregate
+`outbound_rate_deferred` count separately from its general deferred counter.
+Use the count, stage, and time for private diagnosis. Old records start at zero
+and cannot reconstruct prior deferrals. A deferral alone does not notify a
+human. Existing escalations still apply to terminal outcomes.
+
+## Messenger Echo Holds
+
+Support intents can enter the queue while another Messenger send waits for an
+echo. Authorization defers behind a hold before reserving quota. At dispatch,
+a concurrent hold returns the second intent to pending without transport.
+The outbound claim loop closes expired holds and revisits pending echoes,
+including after an interruption between closing a hold and applying its echo.
+A definite rejection releases its hold before the normal retry can proceed.
+
+Only a signed echo carrying the exact opaque Messenger attempt reference in
+its provider metadata can establish a self echo after an ambiguous provider
+result. The reference is scoped to the account and conversation, and it is
+discarded with erased content. Confirmed provider message IDs also correlate
+self echoes. Missing evidence preserves the human-pause behavior. An
+ambiguous delivery remains `delivery_unknown` for operator review.
+
+The local test candidate adds schema revisions `000020` and `000021`. Review
+forward migration, rollback compatibility, and retained audit evidence before
+authorizing any host rollout.
+
 ## Unknown-Delivery Review
 
 An operator reviews only the internal intent/attempt reference, channel enum,

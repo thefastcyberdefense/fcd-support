@@ -171,8 +171,11 @@ export async function runRestoreReconcileCommand(
       const latest = await client.query<{ name: string }>(
         `select name from "${command.target.schema}".pgmigrations order by name desc limit 1`,
       );
+      const prefix = command.schemaRevision + '_';
+      const migrationName = latest.rows[0]?.name ?? '';
       if (
-        !new RegExp(`^${command.schemaRevision}_[a-z0-9_]+$`, 'u').test(latest.rows[0]?.name ?? '')
+        !migrationName.startsWith(prefix) ||
+        !/^[a-z0-9_]+$/u.test(migrationName.slice(prefix.length))
       )
         throw new Error('invalid');
     } finally {

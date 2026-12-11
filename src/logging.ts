@@ -16,6 +16,7 @@ export type SafeLogEvent =
   | 'manifest_request_failed'
   | 'meta_outbound_completed'
   | 'meta_outbound_failed'
+  | 'outbound_rate_deferred'
   | 'meta_verification_accepted'
   | 'meta_verification_rejected'
   | 'meta_webhook_accepted'
@@ -84,6 +85,7 @@ const safeEvents = new Set<SafeLogEvent>([
   'manifest_request_failed',
   'meta_outbound_completed',
   'meta_outbound_failed',
+  'outbound_rate_deferred',
   'meta_verification_accepted',
   'meta_verification_rejected',
   'meta_webhook_accepted',

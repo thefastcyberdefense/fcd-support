@@ -116,7 +116,6 @@ interface PrivacyProjection {
 
 interface CurrentProjection {
   readonly activeClientReviewAt: Date | null;
-  readonly echoHoldUntil: Date | null;
   readonly lastCustomerMessageAt: Date | null;
   readonly latestConsentAction: 'grant' | 'revoke' | null;
   readonly policyVersionId: string | null;
@@ -216,7 +215,7 @@ export class PostgresOutboundIntentStore {
         activeClientReviewAt: projection.activeClientReviewAt,
         channel: draft.channel,
         channelAccountId: draft.channel_account_id,
-        echoHoldUntil: projection.echoHoldUntil,
+        echoHoldUntil: null,
         evaluatedAt: input.evaluatedAt,
         globalSuppressed: projection.suppressions.global_suppressed,
         identityDeleted: projection.suppressions.identity_deleted,
@@ -324,7 +323,7 @@ export class PostgresOutboundIntentStore {
         activeClientReviewAt: projection.activeClientReviewAt,
         channel: authority.channel,
         channelAccountId: authority.channel_account_id,
-        echoHoldUntil: projection.echoHoldUntil,
+        echoHoldUntil: null,
         evaluatedAt: input.evaluatedAt,
         globalSuppressed: projection.suppressions.global_suppressed,
         identityDeleted: projection.suppressions.identity_deleted,
@@ -544,15 +543,6 @@ export class PostgresOutboundIntentStore {
        for share of application, event`,
       [authority.conversation_id, evaluatedAt],
     );
-    const hold = await client.query<{ readonly expires_at: Date }>(
-      `select expires_at
-       from outbound_echo_correlation_holds
-       where conversation_id = $1 and state = 'open' and expires_at > $2
-       order by expires_at desc, id desc
-       limit 1
-       for update`,
-      [authority.conversation_id, evaluatedAt],
-    );
     const privacy = await client.query<{ readonly open: boolean }>(
       `select exists (
          select 1 from privacy_requests
@@ -591,7 +581,6 @@ export class PostgresOutboundIntentStore {
 
     return {
       activeClientReviewAt,
-      echoHoldUntil: hold.rows[0]?.expires_at ?? null,
       lastCustomerMessageAt: latestCustomer.rows[0]?.occurred_at ?? null,
       latestConsentAction: latestConsent === null ? null : (latestConsent.rows[0]?.action ?? null),
       policyVersionId: activePolicy?.id ?? null,

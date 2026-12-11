@@ -9,6 +9,9 @@ export default tseslint.config(
   ...tseslint.configs.strictTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,
   {
+    rules: {
+      '@typescript-eslint/no-unused-vars': ['error', { ignoreRestSiblings: true }],
+    },
     languageOptions: {
       parserOptions: {
         projectService: { allowDefaultProject: ['tests/helpers/admin-socket-process.mjs'] },

@@ -77,7 +77,7 @@ function buildMinimalPdf(lines: readonly string[]): Uint8Array {
 async function seedAuthority(): Promise<void> {
   await db.pool.query(
     `insert into operations_deployments (git_revision,schema_revision,recorded_at,status)
-     values ($1,'000019',$2,'started')`,
+     values ($1,'000021',$2,'started')`,
     ['c'.repeat(40), baseAt],
   );
   const account = await db.pool.query<{ readonly id: string }>(
@@ -349,7 +349,7 @@ async function runReplyOnce(options: {
         keys: [{ version: 'TEST_v1', keyBase64url: Buffer.alloc(32, 0x51).toString('base64url') }],
       }),
       OPS_GIT_REVISION: 'c'.repeat(40),
-      OPS_SCHEMA_REVISION: '000019',
+      OPS_SCHEMA_REVISION: '000021',
       META_WHATSAPP_ACCESS_TOKEN: 'SYNTHETIC_WA_MEDIA_TOKEN',
       META_GRAPH_API_BASE_URL: 'https://graph.facebook.com/v22.0',
       PRIVATE_MEDIA_OCR_URL: 'http://ocr.internal/extract',

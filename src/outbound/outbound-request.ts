@@ -1,3 +1,4 @@
+import { isMessengerEchoReference } from '../meta/messenger-echo-reference.js';
 import { inspect } from 'node:util';
 
 import { z } from 'zod';
@@ -82,7 +83,7 @@ export interface WhatsAppFixedTemplateBody {
 }
 
 export interface MessengerTextBody {
-  readonly message: { readonly text: string };
+  readonly message: { readonly metadata?: string; readonly text: string };
   readonly messaging_type: 'RESPONSE';
   readonly recipient: { readonly id: string };
 }
@@ -224,7 +225,10 @@ export function buildMessengerTextRequest(input: unknown): PreparedOutboundReque
   if (!parsed.success) throw new TypeError('Invalid Messenger text request');
   const value = parsed.data;
   const body: MessengerTextBody = Object.freeze({
-    message: Object.freeze({ text: value.text }),
+    message: Object.freeze({
+      text: value.text,
+      ...(isMessengerEchoReference(value.attemptRef) ? { metadata: value.attemptRef } : {}),
+    }),
     messaging_type: 'RESPONSE',
     recipient: Object.freeze({ id: value.recipient }),
   });

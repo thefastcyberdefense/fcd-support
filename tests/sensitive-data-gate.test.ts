@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
+import { prepareFaqResolutionText } from '../src/knowledge/faq-resolver.js';
+import { prepareManifestText } from '../src/model/manifest-request.js';
 import { inspectSensitiveText } from '../src/safety/sensitive-data-gate.js';
 import type {
   SensitiveDataCategory,
@@ -199,6 +201,110 @@ describe('sensitive-data inference gate', () => {
       reasonCode: 'no_sensitive_data',
       categories: [],
       markers: [],
+    });
+  });
+
+  test.each([
+    {
+      language: 'bn',
+      input: 'র\u200d্যাব সম্পর্কে জানতে চাই।',
+      expected: 'র্যাব সম্পর্কে জানতে চাই।',
+    },
+    { language: 'bn', input: 'কীভা\u200cবে সাহায্য পাব?', expected: 'কীভাবে সাহায্য পাব?' },
+    {
+      language: 'en',
+      input: 'Can technical support help? 👩🏽‍💻',
+      expected: 'Can technical support help? 👩🏽💻',
+    },
+    {
+      language: 'en',
+      input: 'Can you help with veri\u00adfication?',
+      expected: 'Can you help with verification?',
+    },
+  ] as const)(
+    'accept ordinary support text with a contextual Unicode format character ($language)',
+    ({ language, input, expected }) => {
+      expect(inspectSensitiveText(input, language, policy)).toMatchObject({
+        status: 'safe',
+        sanitizedText: expected,
+      });
+    },
+  );
+
+  test.each([
+    { language: 'en', input: 'Do you offer PCAP analysis?' },
+    { language: 'en', input: 'Do you analyse pcap files from an attack?' },
+    { language: 'en', input: 'Do you offer forensic evidence collection?' },
+    { language: 'en', input: 'My .env file was pushed to GitHub, what should I do?' },
+    { language: 'en', input: 'Someone copied my id_rsa, how do I rotate it?' },
+    { language: 'en', input: 'How can I share a packet capture securely?' },
+    { language: 'en', input: 'Do you provide forensic evidence handling services?' },
+    { language: 'en', input: 'Do you provide forensic services?' },
+    { language: 'en', input: 'How do I protect my `.env` file?' },
+    { language: 'en', input: 'What is id_rsa?' },
+    { language: 'bn', input: 'PCAP বিশ্লেষণ করেন কি?' },
+  ] as const)('allow a topic-only support question ($language)', ({ language, input }) => {
+    const result = inspectSensitiveText(input, language, policy);
+    expect(result).toMatchObject({ status: 'safe', sanitizedText: input });
+    expect(prepareFaqResolutionText(result)).toMatchObject({ language });
+  });
+
+  test.each([
+    {
+      category: 'sensitive_incident_evidence',
+      topic: 'Do you offer PCAP analysis?',
+      value: 'SYNTHETIC_PACKET_CAPTURE_DO_NOT_USE',
+    },
+    {
+      category: 'credential_file',
+      topic: 'How do I protect my .env file?',
+      value: 'SYNTHETIC_ENV_CONTENTS_DO_NOT_USE',
+    },
+    {
+      category: 'credential_file',
+      topic: 'My .env file was pushed to GitHub, what should I do?',
+      value: 'SYNTHETIC_ENV_CONTENTS_DO_NOT_USE',
+    },
+    {
+      category: 'sensitive_incident_evidence',
+      topic: 'Do you analyse pcap files from an attack?',
+      value: 'SYNTHETIC_PACKET_CAPTURE_DO_NOT_USE',
+    },
+    {
+      category: 'credential_file',
+      topic: 'What is id_rsa?',
+      value: 'SYNTHETIC_PRIVATE_KEY_MATERIAL_DO_NOT_USE',
+    },
+    {
+      category: 'credential_file',
+      topic: 'Here is `.env`:',
+      value: 'SYNTHETIC_ENV_CONTENTS_DO_NOT_USE',
+    },
+    { category: 'password', topic: 'Pass\u00adword:', value: 'SYNTHETIC_PASSWORD_DO_NOT_USE' },
+  ])(
+    'keep supplied $category material blocked without reflecting it',
+    ({ category, topic, value }) => {
+      const result = inspectSensitiveText(topic + '\n' + value, 'en', policy);
+
+      expect(result).toMatchObject({ status: 'blocked', categories: [category] });
+      expect(() => prepareManifestText(result)).toThrow('Blocked sensitive text');
+      expect(JSON.stringify(result)).not.toContain(value);
+    },
+  );
+
+  test.each([
+    { reason: 'bidirectional override', input: 'Can you help\u202e?' },
+    { reason: 'unrelated zero-width space', input: 'Can you he\u200blp?' },
+    { reason: 'joiner in Latin text', input: 'Can you he\u200dlp?' },
+    { reason: 'non-joiner in a number', input: 'Can you help with 123\u200c456?' },
+    { reason: 'soft hyphen adjacent to a number', input: 'Can you help with 123\u00ad456?' },
+    { reason: 'embedded byte-order mark', input: 'Can you he\ufefflp?' },
+    { reason: 'soft hyphen inside an identifier', input: 'SYNTHETIC_exam\u00adple_token' },
+    { reason: 'vertical tab', input: 'Can you\u000bhelp?' },
+  ])('fail closed on a $reason', ({ input }) => {
+    expect(inspectSensitiveText(input, 'en', policy)).toMatchObject({
+      status: 'blocked',
+      reasonCode: 'malformed_unicode',
     });
   });
 

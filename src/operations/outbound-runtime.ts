@@ -128,8 +128,14 @@ export async function createOutboundRuntime(
       );
     },
     runBatch: async (signal) => {
-      if (worker !== undefined && !signal.aborted)
-        await worker.runBatch({ evaluatedAt: options.now(), workerRef: 'outbound', signal });
+      if (worker === undefined || signal.aborted) return;
+      const result = await worker.runBatch({
+        evaluatedAt: options.now(),
+        workerRef: 'outbound',
+        signal,
+      });
+      if (result.rateLimitDeferred > 0)
+        options.logger.info('outbound_rate_deferred', { eventCount: result.rateLimitDeferred });
     },
   });
   let stop: Promise<void> | undefined;

@@ -47,6 +47,24 @@ describe('website-import SSRF boundary and draft candidate extraction', () => {
     expect(extracted.contentSha256).toMatch(/^[0-9a-f]{64}$/u);
   });
 
+  test('decodes entity references once and preserves encoded examples as text', () => {
+    const extracted = extractWebsiteSnapshotCandidates(
+      '<title>Synthetic FAQ &amp; Help</title><p>Use &amp;lt; to write &lt; in a synthetic example.</p>',
+      'https://example.org/faq',
+    );
+    expect(extracted.title).toBe('Synthetic FAQ & Help');
+    expect(extracted.plainText).toContain('Use &lt; to write < in a synthetic example.');
+  });
+
+  test('extracts visible text around metadata and attributes', () => {
+    const extracted = extractWebsiteSnapshotCandidates(
+      '<title>Synthetic FAQ</title><style media="screen">.synthetic { display: none }</style >' +
+        '<p title="Synthetic > separator">Visible synthetic support instructions.</p>',
+      'https://example.org/faq',
+    );
+    expect(extracted.plainText).toBe('Visible synthetic support instructions.');
+  });
+
   test('bounded HTTPS fetch rejects oversized bodies, non-200 status, and unsafe hostnames before network I/O', async () => {
     let called = 0;
     await expect(

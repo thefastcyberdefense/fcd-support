@@ -88,7 +88,7 @@ async function fixture() {
     signingKey,
     archiveDirectory,
     sourceRevision: 'a'.repeat(40),
-    schemaRevision: '000019',
+    schemaRevision: '000021',
     now,
     timeoutMilliseconds: 10000,
     maximumRows: 1000,
@@ -224,7 +224,6 @@ test.skipIf(!native).each(['count', 'key_versions', 'corruption', 'missing', 'st
       const archiveFile = join(f.options.archiveDirectory, manifest.checkpointRef, 'archive.age');
       if (kind === 'count' || kind === 'key_versions') {
         const { signature: _signature, ...original } = manifest;
-        void _signature;
         const material = {
           ...original,
           ...(kind === 'count' ? { rowCount: 2 } : { requiredKeyVersions: ['TEST_v2'] }),
@@ -365,7 +364,7 @@ test.skipIf(!native).each(['checkpoint', 'export-checkpoint-reference'])(
             CHECKPOINT_MAX_ROWS: '1000',
             CHECKPOINT_MAX_PAYLOAD_BYTES: '1048576',
             OPS_GIT_REVISION: 'a'.repeat(40),
-            OPS_SCHEMA_REVISION: '000019',
+            OPS_SCHEMA_REVISION: '000021',
             OPS_DATABASE_SYSTEM_IDENTIFIER: f.options.expectedDatabaseIdentity.systemIdentifier,
             OPS_DATABASE_NAME: f.options.expectedDatabaseIdentity.databaseName,
             OPS_RESOURCE_LIMITS_JSON: JSON.stringify({

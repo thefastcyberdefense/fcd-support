@@ -60,7 +60,7 @@ test('health principal reads real queue aggregates while customer columns and ad
           ...operationsEnvironment(),
           DATABASE_URL: url.toString(),
           OPS_GIT_REVISION: 'a'.repeat(40),
-          OPS_SCHEMA_REVISION: '000019',
+          OPS_SCHEMA_REVISION: '000021',
           OPS_DATABASE_SYSTEM_IDENTIFIER: target,
           OPS_DATABASE_NAME: 'fcd_support_test',
           OPS_DATABASE_SCHEMA: database.schema,
@@ -111,7 +111,7 @@ test('health principal reads real queue aggregates while customer columns and ad
         checkpoint_ref,source_epoch,sequence,source_revision,schema_revision,
         snapshot_at,valid_until,row_count,required_key_versions,
         ciphertext_bytes,ciphertext_sha256,signature
-      ) values ($1,$2,$3,$4,'000019','2029-12-31T23:55:00.000Z','2030-01-01T12:00:00.000Z',1,array['v1'],64,$5,$6)`,
+      ) values ($1,$2,$3,$4,'000021','2029-12-31T23:55:00.000Z','2030-01-01T12:00:00.000Z',1,array['v1'],64,$5,$6)`,
       [
         `checkpoint_${'a'.repeat(32)}`,
         clockRow?.source_epoch,
