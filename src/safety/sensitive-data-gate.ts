@@ -123,7 +123,7 @@ const topicOnlyQuestions = [
   ),
   new RegExp(String.raw`^(?:can|could) you (?:analyze|review) (?:an? )?${evidenceTopic}\?$`, 'iu'),
   new RegExp(
-    String.raw`^do you (?:offer|provide) ${evidenceTopic} (?:analysis|handling)(?: services)?\?$`,
+    String.raw`^do you (?:offer|provide) ${evidenceTopic} (?:analysis|handling|collection)(?: services)?\?$`,
     'iu',
   ),
   new RegExp(
@@ -134,6 +134,9 @@ const topicOnlyQuestions = [
     String.raw`^(?:how|where) (?:can|should|do) i (?:protect|store|secure) (?:an? |my )?${credentialFileTopic}(?: file)?\?$`,
     'iu',
   ),
+  /^do you analy[sz]e (?:pcap|packet capture) files?(?: from an attack)?\?$/iu,
+  /^my \.env file was pushed to github, what should i do\?$/iu,
+  /^someone copied my (?:id_rsa|id_ed25519), how do i rotate it\?$/iu,
   /^(?:pcap|packet capture) বিশ্লেষণ (?:করেন|করতে পারবেন) কি\?$/iu,
 ] as const;
 

@@ -233,6 +233,10 @@ describe('sensitive-data inference gate', () => {
 
   test.each([
     { language: 'en', input: 'Do you offer PCAP analysis?' },
+    { language: 'en', input: 'Do you analyse pcap files from an attack?' },
+    { language: 'en', input: 'Do you offer forensic evidence collection?' },
+    { language: 'en', input: 'My .env file was pushed to GitHub, what should I do?' },
+    { language: 'en', input: 'Someone copied my id_rsa, how do I rotate it?' },
     { language: 'en', input: 'How can I share a packet capture securely?' },
     { language: 'en', input: 'Do you provide forensic evidence handling services?' },
     { language: 'en', input: 'Do you provide forensic services?' },
@@ -255,6 +259,16 @@ describe('sensitive-data inference gate', () => {
       category: 'credential_file',
       topic: 'How do I protect my .env file?',
       value: 'SYNTHETIC_ENV_CONTENTS_DO_NOT_USE',
+    },
+    {
+      category: 'credential_file',
+      topic: 'My .env file was pushed to GitHub, what should I do?',
+      value: 'SYNTHETIC_ENV_CONTENTS_DO_NOT_USE',
+    },
+    {
+      category: 'sensitive_incident_evidence',
+      topic: 'Do you analyse pcap files from an attack?',
+      value: 'SYNTHETIC_PACKET_CAPTURE_DO_NOT_USE',
     },
     {
       category: 'credential_file',
