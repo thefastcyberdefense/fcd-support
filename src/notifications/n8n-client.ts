@@ -230,7 +230,7 @@ export function createN8nClient(options: N8nClientOptions): N8nClient {
   const resolve =
     options.resolve ??
     (async (hostname: string) =>
-      (await lookup(hostname, { all: true, verbatim: true })).map(({ address, family }) => ({
+      (await lookup(hostname, { all: true, order: 'verbatim' })).map(({ address, family }) => ({
         address,
         family: family as 4 | 6,
       })));

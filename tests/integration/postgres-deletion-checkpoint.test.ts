@@ -224,7 +224,6 @@ test.skipIf(!native).each(['count', 'key_versions', 'corruption', 'missing', 'st
       const archiveFile = join(f.options.archiveDirectory, manifest.checkpointRef, 'archive.age');
       if (kind === 'count' || kind === 'key_versions') {
         const { signature: _signature, ...original } = manifest;
-        void _signature;
         const material = {
           ...original,
           ...(kind === 'count' ? { rowCount: 2 } : { requiredKeyVersions: ['TEST_v2'] }),

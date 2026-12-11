@@ -583,7 +583,6 @@ describe('PostgresConsentPolicy consent recording', () => {
       ...customer,
       source: 'reviewer_recorded' as const,
     };
-    void removed;
     const before = await readConsentMutationState();
     const policy = new PostgresConsentPolicy(pool, syntheticPrivacyKeyring);
 
@@ -791,7 +790,6 @@ describe('PostgresConsentPolicy consent recording', () => {
       ...command,
       source: 'reviewer_recorded' as const,
     };
-    void removed;
     await expect(
       policy.recordReviewerCommand(reviewerMismatch, supportReviewer),
     ).rejects.toMatchObject({ name: 'PolicyIdempotencyConflictError' });

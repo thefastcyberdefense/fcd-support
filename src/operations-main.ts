@@ -407,7 +407,6 @@ export async function runOperationsMain(): Promise<void> {
             const manifest = manifests.find((entry) => entry.backupRef === ref);
             if (manifest === undefined) throw new Error('backup_catalog_invalid');
             const { signature: _signature, ...material } = manifest;
-            void _signature;
             await new PostgresOperationsStore(pool).recordBackup({
               ...material,
               createdAt: new Date(material.createdAt),

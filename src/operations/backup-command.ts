@@ -70,7 +70,6 @@ export async function registerBackup(
   state: 'created' | 'verified',
 ): Promise<void> {
   const { signature: _signature, ...material } = manifest;
-  void _signature;
   const store = new PostgresOperationsStore(pool);
   const prior = await pool.query<{ state: string }>(
     'select state from operations_backups where backup_ref=$1',
@@ -204,7 +203,6 @@ export async function runScheduledBackup(
     }
     manifest ??= await createEncryptedBackup(options);
     const { signature: _signature, ...material } = manifest;
-    void _signature;
     await client.query('begin');
     try {
       await new PostgresOperationsStore({ transactionClient: client }).recordBackup({

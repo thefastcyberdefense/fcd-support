@@ -61,20 +61,17 @@ function harness(overrides: Partial<ReplyDecisionServiceOptions> = {}) {
     order.push('inspect');
     return inspectSensitiveText(text, language, { maximumInputCodePoints: 500 });
   });
-  const resolve = vi.fn(
-    (resolverInput: Parameters<ReplyDecisionServiceOptions['faqResolver']['resolve']>[0]) => {
-      void resolverInput;
-      order.push('faq');
-      return Promise.resolve({
-        status: 'match' as const,
-        answer: 'Synthetic reviewed support answer.',
-        itemReference: 'faq.synthetic.reply',
-        language: 'en' as const,
-        matchKind: 'exact_question' as const,
-        versionReference: 'VERSION_TEST_reply',
-      });
-    },
-  );
+  const resolve = vi.fn<ReplyDecisionServiceOptions['faqResolver']['resolve']>(() => {
+    order.push('faq');
+    return Promise.resolve({
+      status: 'match' as const,
+      answer: 'Synthetic reviewed support answer.',
+      itemReference: 'faq.synthetic.reply',
+      language: 'en' as const,
+      matchKind: 'exact_question' as const,
+      versionReference: 'VERSION_TEST_reply',
+    });
+  });
   const options: ReplyDecisionServiceOptions = {
     faqResolver: { resolve },
     inspectSensitiveText: inspect,

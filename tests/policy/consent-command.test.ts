@@ -32,7 +32,6 @@ describe('consent command validation', () => {
 
   test('parses a reviewer-recorded consent command without a source event', () => {
     const { sourceWebhookEventId, ...reviewerCommand } = customerCommand;
-    void sourceWebhookEventId;
 
     expect(
       parseConsentCommand({

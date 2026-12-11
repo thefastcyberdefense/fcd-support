@@ -270,7 +270,6 @@ test.skipIf(process.env.RUN_ENCRYPTED_BACKUP_TESTS !== 'synthetic-operations-too
       ).toEqual({ status: 'verified' });
       const store = new PostgresOperationsStore(database.pool);
       const { signature: _signature, ...catalog } = manifest;
-      void _signature;
       await store.recordBackup({ ...catalog, createdAt: new Date(manifest.createdAt) });
       await store.recordBackup({
         ...catalog,

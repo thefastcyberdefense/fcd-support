@@ -244,7 +244,7 @@ export async function fetchOfficialWebsiteSnapshot(
   if (isIP(hostname) === 0 && options.fetch === undefined) {
     const resolveHost =
       options.lookupHost ??
-      (async (target: string) => lookup(target, { all: true, verbatim: true }));
+      (async (target: string) => lookup(target, { all: true, order: 'verbatim' }));
     let addresses: readonly { readonly address: string }[];
     try {
       addresses = await resolveHost(hostname);

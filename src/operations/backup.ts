@@ -64,7 +64,6 @@ function payload(manifest: Omit<BackupManifest, 'signature'>): string {
 }
 function unsigned(manifest: BackupManifest): Omit<BackupManifest, 'signature'> {
   const { signature: _signature, ...rest } = manifest;
-  void _signature;
   return rest;
 }
 async function sign(manifest: Omit<BackupManifest, 'signature'>, keyFile: string): Promise<string> {
