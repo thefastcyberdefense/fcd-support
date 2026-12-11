@@ -57,7 +57,7 @@ test('fresh empty application schema forward-migrates once and replay is safe', 
   });
   expect(
     (await database.pool.query('select count(*)::int as count from pgmigrations')).rows,
-  ).toEqual([{ count: 19 }]);
+  ).toEqual([{ count: 21 }]);
 });
 
 test('old admission schema upgrades without discarding its receipt evidence', async () => {
@@ -80,7 +80,7 @@ test('schema mismatch refuses before migration and never runs a down migration',
   ).rejects.toThrow(/^migration_configuration_invalid$/u);
   expect(
     (await database.pool.query('select count(*)::int as count from pgmigrations')).rows,
-  ).toEqual([{ count: 19 }]);
+  ).toEqual([{ count: 21 }]);
 });
 
 test('another deployment advisory lock refuses forward migration without waiting', async () => {

@@ -825,7 +825,7 @@ test.skipIf(!enabled)(
       expect(
         (await pool.query(`select count(*)::int as count from "${source.schema}".pgmigrations`))
           .rows,
-      ).toEqual([{ count: 19 }]);
+      ).toEqual([{ count: 21 }]);
       expect(await readdir(temporaryDirectory)).toEqual([]);
       expect(await readdir(join(archiveDirectory, manifest.backupRef))).toEqual([
         'archive.age',
@@ -1073,7 +1073,7 @@ test.skipIf(!enabled)(
           expect(
             (await pool.query(`select count(*)::int as count from "${older.schema}".pgmigrations`))
               .rows,
-          ).toEqual([{ count: 19 }]);
+          ).toEqual([{ count: 21 }]);
         } finally {
           await migrations.end();
         }
